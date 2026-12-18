@@ -984,7 +984,12 @@ function bodySize(pages) {
       hist.set(k, (hist.get(k) || 0) + n);
     }
   }
-  return weightedMedian(hist) || 12;
+  // The size carrying the most text, not the median: a report with pages of
+  // endnotes set small can hold nearly as much note text as body text, and
+  // the median then lands between the two, on neither.
+  let best = 0, most = 0;
+  for (const [k, n] of hist) if (n > most || (n === most && k > best)) { best = k; most = n; }
+  return best || 12;
 }
 
 // Items carrying no glyphs tell us nothing and break the geometry. Rotated
@@ -1053,6 +1058,19 @@ function groupLines(items, body) {
     if (row) row.items.push(it);
     else rows.push({ y: it.y, items: [it] });
   }
+  // A superscript note number raised a little further than the tolerance
+  // becomes a "line" of its own, read out as a stray number between two
+  // halves of a sentence. Put it back on the line it rides above.
+  const markOnly = r => r.items.every(it => it.size < body * 0.8 && NOTE_MARK.test(it.str.trim() || "0"));
+  for (let k = rows.length - 1; k >= 0; k--) {
+    const r = rows[k];
+    if (!markOnly(r)) continue;
+    const below = rows.filter(o => o !== r && !markOnly(o) && o.y < r.y && r.y - o.y <= body * 0.7)
+      .sort((a, b) => b.y - a.y)[0];
+    if (!below) continue;
+    below.items.push(...r.items);
+    rows.splice(k, 1);
+  }
   for (const r of rows) {
     r.items.sort((a, b) => a.x - b.x);
     // Weight by characters so a lone superscript digit cannot define the line.
@@ -1119,8 +1137,14 @@ function furnitureCandidates(rows, pageHeight, pitch) {
   const set = new Set(rows.filter(r => r.y >= top || r.y <= bottom));
   if (rows.length > 2) {
     const n = rows.length;
-    if (rows[0].y - rows[1].y > pitch * 2) set.add(rows[0]);
-    if (rows[n - 2].y - rows[n - 1].y > pitch * 2) set.add(rows[n - 1]);
+    // The edge line set apart by a wide gap, looking past any line already
+    // in the margin band (a stamped page number above the running head).
+    let i = 0;
+    while (i < 2 && i < n - 2 && set.has(rows[i])) i++;
+    if (rows[i].y - rows[i + 1].y > pitch * 2) set.add(rows[i]);
+    let j = n - 1;
+    while (j > n - 3 && j > 1 && set.has(rows[j])) j--;
+    if (rows[j - 1].y - rows[j].y > pitch * 2) set.add(rows[j]);
   }
   return set;
 }
@@ -1677,8 +1701,17 @@ function pdfPagesToMarkdown(pages, opts = {}) {
           // line finished.
           const outdent = r.x < prev.x - ind && paraIsList;
           const capWrap = [...prev.items, ...r.items].some(it => it.besideCap);
+          // A short line is no proof of a paragraph's end in ragged-right
+          // text, where the layout program balances line lengths and breaks
+          // early even when the next word would fit. Mid-sentence (no closing
+          // stop, and the line below starting in lower case) and most of the
+          // way across, it runs on. A word list's short lines stay apart.
+          const edge = prev.colRight && r.right < prev.colRight - body * 2
+            ? Math.max(prev.right, r.right) : (prev.colRight || prev.right);
+          const runsOn = !/(?:[.!?:]["'’”)]?|\))$/.test(para.trim()) && /^[\p{Ll}(]/u.test(text) &&
+            prev.right - prev.x >= (edge - prev.x) * 0.7;
           if (gap > pitch * 1.35 || gap < 0 || outdent ||
-              (!capWrap && (firstIndent || endsEarly(prev, r, body)))) flush();
+              (!capWrap && (firstIndent || (endsEarly(prev, r, body) && !runsOn)))) flush();
         } else {
           // The top of the next column: a new paragraph only if it is
           // indented there or the last line of the previous column stopped
@@ -1710,6 +1743,9 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   }
   flushHeading();
   flush();
+  // A heading with nothing after it (an endnotes page whose notes were all
+  // set aside as footnotes) would be read out as a dangling title.
+  while (blocks.length && /^#+ /.test(blocks[blocks.length - 1])) blocks.pop();
 
   return blocks.join("\n\n");
 }

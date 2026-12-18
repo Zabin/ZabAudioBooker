@@ -273,6 +273,21 @@ usual margin band. Up to three lines set close together from the very top or
 bottom edge are also treated as furniture once the same line sits at the same
 height on several pages.
 
+**Ragged-right text.** A short line normally closes its paragraph, but in
+text set ragged-right the layout program balances line lengths and breaks a
+line early even when the next word would fit. So a line that stops short
+mid-sentence (no closing stop, and the next line starting in lower case) and
+still runs most of the way across carries on into the next. A word list's
+short lines stay apart.
+
+**Body size and note numbers.** The body size is the size that carries the most
+text. Taking the median instead went wrong on a report whose pages of small
+endnotes held nearly as much text as its body. A superscript note number
+raised a little further than usual no longer becomes a line of its own between
+two halves of a sentence. A running head sitting under a stamped page number
+is recognised, and a closing heading with nothing under it (an endnotes page
+whose notes were all set aside) is dropped.
+
 **Letterspaced small caps.** Running heads and section headings are often set
 `I N T R O D U C T I O N`, and those spaces are really in the PDF's text, not an
 artefact of the geometry — read aloud it is twelve letter names. A line whose

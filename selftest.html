@@ -525,6 +525,74 @@ step({
 });
 
 step({
+  id: "pdf-ragged", title: "PDF body size, stray note numbers, ragged-right lines and stamped running heads",
+  why: "Automated: a report whose endnotes hold nearly as much text as its body, superscript note numbers raised just above a line, ragged-right prose whose lines stop short mid-sentence beside a word list that must stay apart, a running head under a stamped page number, and an endnotes heading left with nothing under it.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, bodySize } = appWin.ZAB;
+    const it = (str, x, y, size = 10, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+
+    // 1. Body text slightly outweighs small endnote text: the body size is
+    //    the size carrying the most text, not the median between the two.
+    const words = n => "word ".repeat(n).trim();
+    const sized = { page: 1, w: 612, h: 792, items: [
+      it(words(220), 60, 700, 11.5), it(words(200), 60, 600, 8), it(words(30), 60, 500, 10),
+    ] };
+    assertEqual(bodySize([sized]), 11.5, "the body size should be the size with the most text");
+
+    // 2. A superscript note number raised a little more than usual is not a
+    //    line of its own between the two halves of a sentence.
+    const notePage = { page: 1, w: 612, h: 792, items: [
+      it("an overall stabilizing effect during an era in which surprise attacks and nuclear", 60, 700),
+      it("arms imbalances were feared.", 60, 686),
+      it("1", 200, 690.5, 6.6),
+      it("By providing a means of verification, satellites also", 206, 686),
+      it("contributed to arms control agreements between the two Cold War superpowers.", 60, 672),
+    ] };
+    const md2 = pdfPagesToMarkdown([notePage], { bodySize: 10 });
+    assertMatch(md2, /and nuclear arms imbalances were feared\. By providing/, "the sentence should run on with the note number dropped");
+    assertTrue(!/\n\n1\n\n/.test(md2), "the note number should not stand as a paragraph");
+
+    // 3. Ragged-right prose: a line that stops short mid-sentence runs on to
+    //    the next; a word list's short lines below stay apart.
+    const ragged = { page: 1, w: 612, h: 792, items: [
+      it("Russia's defense industry has been able to maneuver around the Western sanctions regime so far", 60, 700),
+      it("because it continues to rely on stockpiles. Last year's report found that,", 60, 686),
+      it("during the first year of the war, sanctions created shortages of the higher-end foreign", 60, 672),
+      it("components and parts it needed to keep its factories going.", 60, 658),
+      it("to tape, to record", 60, 630),
+      it("to enlist, to sign up, to enroll, to register for a course or program", 60, 616),
+    ] };
+    const md3 = pdfPagesToMarkdown([ragged], { bodySize: 10 });
+    assertMatch(md3, /report found that, during the first year of the war/, "short lines mid-sentence should run on");
+    assertMatch(md3, /to tape, to record\n\nto enlist/, "a word list's short line should stay apart");
+
+    // 4. A running head sitting under a stamped page number, at the body
+    //    size, repeated on every page, is left out.
+    const pages = [1, 2, 3, 4].map(n => ({ page: n, w: 442, h: 690, items: [
+      it(String(33 + n), 1, 642, 6),
+      it("Space Strategy and Military Doctrine", 48, 608),
+      it(`Page ${n} begins with a line of body text that runs across the column.`, 48, 578),
+      it("A second line of body text on the page carries on across the column", 48, 564),
+      it("and a third line of body text on the page runs across the column too", 48, 550),
+      it("before a fourth line of body text on the page ends with a full stop.", 48, 536),
+    ] }));
+    const md4 = pdfPagesToMarkdown(pages, { bodySize: 10 });
+    assertTrue(!/Space Strategy and Military Doctrine/.test(md4), "the running head under a stamped number should be left out");
+
+    // 5. A heading with nothing after it is not read as a dangling title.
+    const tail = { page: 1, w: 612, h: 792, items: [
+      it("The last paragraph of the report ends here with a full stop.", 60, 700),
+      it("NOTES", 60, 640, 16),
+    ] };
+    const md5 = pdfPagesToMarkdown([tail], { bodySize: 10 });
+    assertTrue(!/NOTES/.test(md5), "a trailing heading with no text under it should be dropped");
+    return "body size by most text; stray note numbers rejoined; ragged lines run on, word lists kept apart; stamped running heads and an empty closing heading dropped";
+  },
+});
+
+step({
   id: "pdf-glyph-shift", title: "PDF fonts that store glyph numbers are decoded; stacked running heads are removed",
   why: "Automated: a synthetic font whose letters sit 29 codes low (as old Windows print-to-PDF fonts do), and a three-line running head repeated on every page well below the usual margin band.",
   kind: "auto",

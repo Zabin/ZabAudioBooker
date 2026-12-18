@@ -473,9 +473,15 @@ function inlineToSpeech(s, opts = {}) {
   s = s.replace(/\[\^[^\]]*\]/g, "");                 // footnote references
   s = s.replace(/<https?:\/\/[^>]*>/gi, "");          // autolinks
   s = s.replace(/<[^@\s>]+@[^\s>]+>/g, "");
-  s = s.replace(/\bhttps?:\/\/\S+/gi, "");            // bare URLs
+  // Bare URLs, leaving the bracket or stop that closes round one, so
+  // "(https://example.org)." loses the address and then the empty brackets.
+  s = s.replace(/\bhttps?:\/\/[^\s<>"]*[^\s<>"().,;:!?'’”\]]/gi, "");
   s = s.replace(/<!--[\s\S]*?-->/g, "");
   s = s.replace(/<\/?[A-Za-z][^>]*>/g, "");           // inline HTML tags
+  // A tag cut off before its ">" (web pages printed to PDF sometimes show a
+  // broken one as text). Named tags only, so prose like "x <y" is left alone.
+  s = s.replace(/<\/?(?:span|div|p|a|b|i|u|em|strong|br|img|font|sup|sub|small|section|figure|iframe|script|style)\b(?:\s+[\w-]+(?:=(?:"[^"]*"?|'[^']*'?|[^\s>]*))?)*\s*\/?/gi, "");
+  s = s.replace(/\(\s*\)|\[\s*\]/g, "");
 
   s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "$1");
   s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
@@ -489,11 +495,12 @@ function inlineToSpeech(s, opts = {}) {
   s = decodeEntities(s);
   s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => parked[+n]);
   if (opts.stripEmoji !== false) s = s.replace(/[\p{Extended_Pictographic}\uFE0F]/gu, "");
-  return s.replace(/\s+/g, " ").trim();
+  s = s.replace(/\s+/g, " ").trim();
+  return /[\p{L}\p{N}]/u.test(s) ? s : "";   // nothing left to say
 }
 
 // Kokoro's splitter breaks on sentence boundaries, so give every block one.
-function endSentence(s) { return /[.!?]["')\]]?$/.test(s) ? s : s + "."; }
+function endSentence(s) { return /[.!?]["')\]’”»]?$/.test(s) ? s : s + "."; }
 
 // Kokoro's context is 510 phoneme tokens, and TextSplitterStream only breaks on
 // sentence boundaries. A run carrying no terminal punctuation therefore reaches
@@ -910,6 +917,27 @@ function applyGlyphShift(pages, plan) {
   return { pages: out, fixed };
 }
 
+// Word and other office programs set bullets and a few signs in the Symbol and
+// Wingdings fonts, and a PDF made from them often carries those characters as
+// the font's own code moved into the private-use block (U+F0xx). Those are
+// known: the low byte is the font's code. Bullets become a bullet, so the list
+// is read as a list; the handful of Symbol signs a sentence needs keep their
+// meaning; any other dingbat (an end-of-article mark, an arrow) is decoration
+// and goes quietly. Adobe's private-use copyright and trademark signs are fixed
+// too, whatever the font.
+const SYMBOL_SIGNS = new Map([[0xb7, "•"], [0xd3, "©"], [0xe3, "©"], [0xd2, "®"], [0xe2, "®"],
+  [0xd4, "™"], [0xe4, "™"], [0xb0, "°"], [0xb1, "±"], [0xb4, "×"], [0xb8, "÷"], [0x2d, "−"]]);
+const DINGBAT_BULLETS = new Set([0x9f, 0xa7, 0xa8, 0x6c, 0x6e, 0x6f, 0x71, 0x75, 0x76, 0x77, 0xd8, 0xfc, 0xfe]);
+const ADOBE_SIGNS = new Map([[0xf6d9, "©"], [0xf6da, "®"], [0xf6db, "™"], [0xf8e9, "©"], [0xf8ea, "®"], [0xf8eb, "™"]]);
+function symbolFontChar(cp, face) {
+  if (ADOBE_SIGNS.has(cp)) return ADOBE_SIGNS.get(cp);
+  if (cp < 0xf020 || cp > 0xf0ff || !face) return undefined;
+  const low = cp - 0xf000;
+  if (/symbol/i.test(face)) return SYMBOL_SIGNS.get(low);
+  if (/wingding|webding|dingbat|zapf/i.test(face)) return DINGBAT_BULLETS.has(low) ? "•" : "";
+  return undefined;
+}
+
 function decodePages(pages, plan) {
   let dropped = 0;
   const decoded = pages.map(pg => ({
@@ -920,7 +948,7 @@ function decodePages(pages, plan) {
       for (const ch of it.str) {
         const cp = ch.codePointAt(0);
         if (!isPrivateUse(cp)) { str += ch; continue; }
-        const mapped = plan.get(cp);
+        const mapped = plan.get(cp) ?? symbolFontChar(cp, it.face);
         if (mapped === undefined) dropped++;
         else str += mapped;
       }
@@ -1710,7 +1738,12 @@ function pdfPagesToMarkdown(pages, opts = {}) {
             ? Math.max(prev.right, r.right) : (prev.colRight || prev.right);
           const runsOn = !/(?:[.!?:]["'’”)]?|\))$/.test(para.trim()) && /^[\p{Ll}(]/u.test(text) &&
             prev.right - prev.x >= (edge - prev.x) * 0.7;
-          if (gap > pitch * 1.35 || gap < 0 || outdent ||
+          // A raised note number can push its line down (web pages printed
+          // to PDF grow the line box round it), so a wider gap beside one is
+          // no paragraph break when the sentence plainly runs on.
+          const marked2 = [prev, r].some(o => o.items.some(it => it.size < body * 0.8 && NOTE_MARK.test(it.str.trim())));
+          const stretched = marked2 && runsOn && gap <= pitch * 1.9;
+          if ((gap > pitch * 1.35 && !stretched) || gap < 0 || outdent ||
               (!capWrap && (firstIndent || (endsEarly(prev, r, body) && !runsOn)))) flush();
         } else {
           // The top of the next column: a new paragraph only if it is
@@ -1746,6 +1779,8 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   // A heading with nothing after it (an endnotes page whose notes were all
   // set aside as footnotes) would be read out as a dangling title.
   while (blocks.length && /^#+ /.test(blocks[blocks.length - 1])) blocks.pop();
+  // A web page printed to PDF keeps the label of an embedded video player.
+  for (let k = blocks.length - 1; k >= 0; k--) if (/^Watch on(?: YouTube)?$/i.test(blocks[k].trim())) blocks.splice(k, 1);
 
   return blocks.join("\n\n");
 }
@@ -1790,6 +1825,7 @@ async function pdfExtractPages(bytes, onProgress) {
           size: g.size, rot: g.rot, width: i.width || 0,
           bold: BOLD_FONT.test(fontNames[i.fontName] || ""),
           font: i.fontName || "",
+          face: fontNames[i.fontName] || "",
         };
       }),
     });

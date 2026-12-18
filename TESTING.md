@@ -23,7 +23,7 @@ judge.
 ## Why this needs your testing
 
 The automated tests cover the parts that can run without a network connection:
-97 assertions in `selftest.html` over Markdown parsing, chapter splitting and
+108 assertions in `selftest.html` over Markdown parsing, chapter splitting and
 max-chunk-length splitting, PDF and EPUB conversion, the WAV encoder, error
 handling and the interface. Those all pass.
 
@@ -38,7 +38,8 @@ publications, a two-page-spread capstone document, two journal articles and an
 OCR'd book chapter), then checked on four more (two workshop manuals with
 three-line running heads, a book in a glyph-number font, and a long French
 course module) and sixteen more (policy reports, think-tank papers, journal
-articles, book chapters and a course calendar), by counting paragraphs that break mid-sentence and
+articles, book chapters and a course calendar) and eight more (Arctic policy
+papers, some of them web pages printed to PDF), by counting paragraphs that break mid-sentence and
 comparing the words kept against a second extractor. Those documents are not in
 this repository; the `pdf-layout` self-test step holds synthetic pages with the
 same layouts. What that does not cover is real books at large, which are

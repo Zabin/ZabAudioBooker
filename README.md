@@ -288,6 +288,16 @@ two halves of a sentence. A running head sitting under a stamped page number
 is recognised, and a closing heading with nothing under it (an endnotes page
 whose notes were all set aside) is dropped.
 
+**Web pages and office files.** A web page printed to PDF grows the line box
+round a raised note number, so the gap below it looks like a paragraph break;
+where the sentence plainly carries on, it runs on. Bullets that Word sets in the
+Symbol or Wingdings font arrive as private-use codes and are turned back into
+bullets, so the list reads as a list; other dingbats (an end-of-article mark)
+are dropped quietly, and Adobe's private-use copyright and trademark signs are
+read as themselves. When reading aloud, bracketed links, a broken HTML tag shown
+as text, an embedded video's "Watch on" label and empty brackets are left out,
+and a quotation that ends a paragraph gets no extra full stop.
+
 **Letterspaced small caps.** Running heads and section headings are often set
 `I N T R O D U C T I O N`, and those spaces are really in the PDF's text, not an
 artefact of the geometry — read aloud it is twelve letter names. A line whose

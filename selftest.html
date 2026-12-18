@@ -709,6 +709,73 @@ step({
 });
 
 step({
+  id: "pdf-web-print", title: "PDF from a web page or office program: stretched lines, Symbol bullets, leftover links and tags",
+  why: "Automated: a web page printed to PDF, where a raised note number pushes its line down mid-sentence, bullets set in the Symbol font arrive as private-use codes, and the page's links, a broken HTML tag and a video player's label come through as text; plus a quotation that ends a paragraph.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, decodePages, mdToSpeech } = appWin.ZAB;
+    const it = (str, x, y, size = 9, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+
+    // 1. A raised note number widens the gap to the next line, but the
+    //    sentence plainly runs on, so the paragraph does too. A real
+    //    paragraph gap still splits.
+    const web = { page: 1, w: 612, h: 792, items: [
+      it("The Arctic is an ample tale of economics and oil, territories, and politics, particularly the Russian reassertion on the Arctic", 15, 400),
+      it("region.", 15, 385), it("1", 50, 388, 3.6),
+      it(" Climate change is a precursor for the new geopolitical contest as the dawn of global warming is changing the peaceful", 54, 385),
+      it("pace of the region and the unprecedented changes in the Arctic are setting the course for a challenging situation.", 15, 374.5),
+      it("Russian Arctic strategy aims to develop untapped energy reservoirs to elevate its economy and this includes", 15, 348),
+      it("the interrelated projects of Yamal LNG and the Northern Sea Route, which are strengthening the Russian", 15, 337.5),
+      it("economy, while besides this the Russian attempts to build new bases add to the geopolitical calculus of", 15, 327),
+      it("the region, and Moscow is undergoing an overhaul of the old bases to counter threats to its oil and gas", 15, 316.5),
+      it("territories and to keep its hold on the untapped energy reservoirs in the region for many years to come.", 15, 306),
+    ] };
+    const md1 = pdfPagesToMarkdown([web], { bodySize: 9 });
+    assertMatch(md1, /reassertion on the Arctic region\./, "a line pushed down by a note number should run on");
+    assertMatch(md1, /challenging situation\.\n\nRussian Arctic strategy/, "a real paragraph gap should still split");
+
+    // 2. Bullets in the Symbol font come through as U+F0B7; with the font
+    //    named they become bullets and the list reads as a list. An
+    //    end-of-article dingbat goes quietly; an unknown code is still counted.
+    const sym = { page: 1, w: 612, h: 792, items: [
+      it("\uF0B7", 60, 700, 10, { face: "Symbol" }), it("Biodiversity Strategy", 78, 700, 10),
+      it("\uF0B7", 60, 686, 10, { face: "Symbol" }), it("Blue Economy and blue growth", 78, 686, 10),
+      it("conflict and strife. \uF0B3", 60, 660, 10, { face: "Wingdings2" }),
+      it("Database copyright \uF6D9 2026.", 60, 640, 10, { face: "Times" }),
+      it("\uE123", 60, 620, 10, { face: "Arial" }),
+    ] };
+    const dec = decodePages([sym], new Map());
+    const strs = dec.pages[0].items.map(i => i.str);
+    assertEqual(strs[0], "•", "a Symbol-font bullet should become a bullet");
+    assertEqual(strs[4], "conflict and strife. ", "a decorative dingbat should be dropped");
+    assertEqual(strs[5], "Database copyright © 2026.", "Adobe's private-use copyright sign should be a copyright sign");
+    assertEqual(dec.dropped, 1, "only the unknown private-use code should be counted as dropped");
+    const md2 = pdfPagesToMarkdown(dec.pages, { bodySize: 10 });
+    assertMatch(md2, /- Biodiversity Strategy\n\n- Blue Economy/, "the bullets should make a list");
+
+    // 3. Read aloud, a page's bracketed links, a broken tag, the video
+    //    label and an empty bracket are left out; a closing quotation mark
+    //    already ends the sentence.
+    const md3 = "(https://example.org)\n\n(https://example.org/my-account/)\n\n# Title\n\n" +
+      "“They have never had the need to.” </span\n\n<span style=\"subtitle\n\nThe Arctic Council (https://arctic-council.org) met in March.";
+    const sp = mdToSpeech(md3);
+    assertTrue(!/\(|<|span|https/.test(sp), "links, brackets and tag pieces should not be read: " + sp);
+    assertMatch(sp, /need to\.”\n\n/, "no extra stop after a closing quotation mark");
+    assertMatch(sp, /The Arctic Council met in March\./, "a link inside a sentence should leave the sentence whole");
+    const md4 = pdfPagesToMarkdown([{ page: 1, w: 612, h: 792, items: [
+      it("A paragraph of body text before an embedded video on the page runs across", 60, 700, 10),
+      it("the column and then ends here with a full stop.", 60, 688, 10),
+      it("Watch on", 60, 662, 10),
+      it("A paragraph of body text after the embedded video on the page runs across", 60, 636, 10),
+      it("the column and then ends here with a full stop.", 60, 624, 10),
+    ] }], { bodySize: 10 });
+    assertTrue(!/Watch on/.test(md4), "a video player's label should be left out");
+    return "a note number's stretched gap runs on; Symbol and Wingdings bullets read as a list, dingbats dropped; links, broken tags and a video label left unread";
+  },
+});
+
+step({
   id: "pdf-glyph-shift", title: "PDF fonts that store glyph numbers are decoded; stacked running heads are removed",
   why: "Automated: a synthetic font whose letters sit 29 codes low (as old Windows print-to-PDF fonts do), and a three-line running head repeated on every page well below the usual margin band.",
   kind: "auto",

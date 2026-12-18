@@ -524,6 +524,122 @@ step({
   },
 });
 
+step({
+  id: "pdf-layout-model", title: "The optional layout model's regions are used, without downloading it",
+  why: "Automated: synthetic pages carrying the regions the layout model would mark (running head, figure, footnote, three columns, titles, reference list), so what each region does is checked with no download.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, layoutRegions } = appWin.ZAB;
+    const it = (str, x, y, size = 10, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+    const box = (label, left, bottom, right, top) => ({ label, score: 0.9, left, bottom, right, top });
+    const words = ["alpha", "beta", "gamma", "delta", "epsilon"];
+    const fill = (n, k = 0) => Array.from({ length: n }, (_, i) => words[(i + k) % words.length]).join(" ");
+
+    // 1. Regions the model marks as furniture, figure, footnote or reference
+    //    list are not read; the body text is, and the reference list is reported.
+    const body = [
+      it("The body text begins here and runs to the full measure of", 60, 700),
+      it("the column before it stops at the end of the sentence.", 60, 688),
+    ];
+    const page1 = { page: 1, w: 612, h: 792, items: [
+      it("Journal of Examples Running Head", 200, 760),
+      ...body,
+      it("Fig label one", 100, 600), it("Axis label", 100, 580),
+      it("A short note set at body size at the foot.", 60, 120),
+      it("References", 60, 300, 10, { bold: true }),
+      it("Smith, J. 2020. A Book of Examples. Ottawa: Press.", 60, 280),
+      it("17", 300, 40),
+    ], regions: [
+      box("header", 190, 755, 420, 775),
+      box("text", 55, 680, 560, 712),
+      box("image", 90, 570, 300, 620),
+      box("footnote", 55, 110, 560, 135),
+      box("reference", 55, 295, 200, 312),
+      box("reference_content", 55, 270, 560, 292),
+      box("number", 290, 35, 320, 52),
+    ] };
+    const notes = [];
+    const md1 = pdfPagesToMarkdown([page1], { bodySize: 10, onNote: n => notes.push(n) });
+    assertMatch(md1, /^The body text begins here and runs to the full measure of the column before it stops at the end of the sentence\.$/m, "body text should be read whole");
+    for (const gone of ["Running Head", "Fig label", "Axis label", "A short note", "Smith, J.", "References", "17"]) {
+      assertTrue(!md1.includes(gone), `"${gone}" sits in a region that is not read, so it should be left out`);
+    }
+    assertTrue(notes.some(n => /reference list/.test(n)), "leaving out a reference list should be reported");
+    assertTrue(notes.some(n => /figures/.test(n)), "leaving out text inside a figure should be reported");
+
+    // 2. Three columns: read one after another, which the rules alone cannot
+    //    do, since they look for a single gutter.
+    const cols = [60, 240, 420];
+    const items3 = [], regions3 = [];
+    cols.forEach((x, c) => {
+      for (let i = 0; i < 6; i++) items3.push(it(`Col${c + 1} line${i + 1} ` + fill(4, i), x, 700 - i * 12));
+      regions3.push(box("text", x - 4, 630, x + 150, 712));
+    });
+    const md2 = pdfPagesToMarkdown([{ page: 1, w: 612, h: 792, items: items3, regions: regions3 }], { bodySize: 10 });
+    const pos = s => md2.indexOf(s);
+    assertTrue(pos("Col1 line6") < pos("Col2 line1") && pos("Col2 line6") < pos("Col3 line1"),
+      "three columns should be read one whole column after another");
+
+    // 3. A title the model marks is a heading even at body size and weight;
+    //    a lead-in phrase it marks, followed by the rest of its sentence, is not.
+    const page3 = { page: 1, w: 612, h: 792, items: [
+      it("Findings", 60, 700),
+      it("The first paragraph under the title says something complete.", 60, 680),
+      it("Additionally,", 60, 650),
+      it("the second paragraph carries on after its lead-in phrase.", 60, 638),
+    ], regions: [
+      box("paragraph_title", 55, 695, 120, 712),
+      box("text", 55, 675, 560, 692),
+      box("paragraph_title", 55, 645, 130, 662),
+      box("text", 55, 630, 560, 650),
+    ] };
+    const md3 = pdfPagesToMarkdown([page3], { bodySize: 10 });
+    assertMatch(md3, /^#+ Findings$/m, "a title the model marks should become a heading");
+    assertMatch(md3, /^Additionally, the second paragraph carries on/m, "a lead-in phrase should stay in its paragraph");
+
+    // 4. Without regions (the switch off) nothing changes.
+    const plain = { page: 1, w: 612, h: 792, items: page3.items };
+    assertEqual(pdfPagesToMarkdown([{ ...plain, regions: [] }], { bodySize: 10 }),
+      pdfPagesToMarkdown([plain], { bodySize: 10 }), "a page with no regions should read as before");
+
+    // 5. A running head is left out only where the model is fairly sure, the
+    //    box sits in the margin band and its text is not set like a heading:
+    //    a chapter title it calls a header, or a quotation it calls a footer
+    //    halfway down a page, is read. Ragged-right lines inside one of the
+    //    model's blocks run on into a paragraph.
+    const page5 = { page: 1, w: 612, h: 792, items: [
+      it("Chapter 3 Considerations", 60, 740, 14, { bold: true }),
+      it("Space is a place where the strong do as they can.", 120, 420),
+      it("The text of the chapter starts with", 60, 380),
+      it("a sentence that runs on to the line below and ends there.", 60, 368),
+    ], regions: [
+      { ...box("header", 55, 735, 300, 758), score: 0.55 },
+      box("footer", 115, 415, 400, 432),
+      box("text", 55, 360, 560, 392),
+    ] };
+    const md5 = pdfPagesToMarkdown([page5], { bodySize: 10 });
+    assertMatch(md5, /Chapter 3 Considerations/, "a heading-styled box the model is unsure about should be read");
+    assertMatch(md5, /the strong do as they can/, "a footer box halfway down the page should be read");
+    assertMatch(md5, /^The text of the chapter starts with a sentence that runs on to the line below and ends there\.$/m,
+      "a short line inside a block should run on when the sentence does");
+
+    // 6. The model's boxes, in an 800 x 800 picture with y down, land on the
+    //    page in its own coordinates, and weak detections are dropped.
+    const vp = { width: 612, height: 792, convertToPdfPoint: (x, y) => [x, 792 - y] };
+    const det = new Float32Array([
+      12, 0.9, 0, 0, 400, 80, 5,     // header across the top half of the width
+      22, 0.2, 0, 400, 800, 800, 9,  // a weak "text" guess
+    ]);
+    const regs = layoutRegions(det, vp);
+    assertEqual(regs.length, 1, "a detection below the threshold should be dropped");
+    assertEqual(regs[0].label, "header", "the class number should map to its label");
+    assertTrue(Math.abs(regs[0].right - 306) < 0.01 && Math.abs(regs[0].top - 792) < 0.01 &&
+      Math.abs(regs[0].bottom - (792 - 80 / 800 * 792)) < 0.01, "boxes should be scaled back to page coordinates");
+    return "regions drop furniture, figures, notes and references; three columns read in order; titles checked; unsure running heads and ragged lines kept";
+  },
+});
+
 group("Encoding & containers — instant, synthetic audio");
 
 step({

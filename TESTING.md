@@ -23,7 +23,7 @@ judge.
 ## Why this needs your testing
 
 The automated tests cover the parts that can run without a network connection:
-70 assertions in `selftest.html` over Markdown parsing, chapter splitting and
+84 assertions in `selftest.html` over Markdown parsing, chapter splitting and
 max-chunk-length splitting, PDF and EPUB conversion, the WAV encoder, error
 handling and the interface. Those all pass.
 
@@ -40,6 +40,14 @@ comparing the words kept against a second extractor. Those documents are not in
 this repository; the `pdf-layout` self-test step holds synthetic pages with the
 same layouts. What that does not cover is real books at large, which are
 messier than any handful of documents or a fixture I wrote myself.
+
+The optional layout model was run over the same ten documents with
+onnxruntime in Node, the model's regions cached, and the output compared with
+the rules alone (paragraphs broken mid-sentence: 83 down to 18). With the
+switch off the output was checked to be byte-for-byte what it was before. The
+`pdf-layout-model` self-test step feeds synthetic pages the regions the model
+would return, so it runs without the download. What has not been tried is the
+model in a real browser: the download, the cache, and WebGPU.
 
 If numbers go missing from a converted PDF, that is the private-use case: check
 the message under the text box, which says how many glyphs could not be read.

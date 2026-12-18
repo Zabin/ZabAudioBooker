@@ -196,6 +196,13 @@
       accept=".md,.markdown,.mdown,.mkd,.txt,.epub,.pdf,text/markdown,text/plain,application/epub+zip,application/pdf"
       class="hidden">
     <div class="queue hidden" id="queue"></div>
+    <div class="check" style="margin-top:10px; flex-wrap:wrap">
+      <input type="checkbox" id="pdfLayout">
+      <label for="pdfLayout" style="margin:0; font-size:14px; color:inherit">Use the layout model for PDFs</label>
+      <button type="button" id="forgetLayout" class="small hidden"
+        title="Delete the saved layout model from this browser. Turning the switch on again downloads it again.">Remove saved model</button>
+      <span class="stats" id="pdfLayoutStatus" style="margin:0; flex-basis:100%"></span>
+    </div>
     <textarea id="md" placeholder="# Chapter One&#10;&#10;Or paste your Markdown straight in here."></textarea>
     <div class="stats" id="stats"></div>
   </section>
@@ -702,6 +709,36 @@ function slugify(s, fallback) {
 
 const PDFJS_VERSION = "6.3.289";
 const PDFJS_BASE = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VERSION}/build/`;
+
+// The optional layout model: PP-DocLayoutV3 (Baidu PaddlePaddle, Apache-2.0),
+// fetched from the PaddlePaddle team's own Hugging Face repo at a fixed
+// revision, and run with onnxruntime-web. It never reads text: it only marks
+// out regions of a picture of each page (header, footnote, figure, title,
+// References...), and the rules below still read the text layer.
+const ORT_VERSION = "1.31.1";
+const ORT_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
+const LAYOUT_MODEL_URL = "https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_onnx/resolve/" +
+  "46bbdf188bb0a772c08aed74882ce7e51a8f1ea6/inference.onnx";
+const LAYOUT_MODEL_BYTES = 130502049;
+const LAYOUT_CACHE = "zab-layout";
+const LAYOUT_SIZE = 800;
+const LAYOUT_THRESHOLD = 0.45;
+const LAYOUT_LABELS = [
+  "abstract", "algorithm", "aside_text", "chart", "content", "display_formula", "doc_title",
+  "figure_title", "footer", "footer_image", "footnote", "formula_number", "header", "header_image",
+  "image", "inline_formula", "number", "paragraph_title", "reference", "reference_content", "seal",
+  "table", "text", "vertical_text", "vision_footnote",
+];
+// Regions whose text is never read, and the reason, which names the note.
+const LAYOUT_SKIP = {
+  header: "furniture", footer: "furniture", number: "furniture",
+  header_image: "furniture", footer_image: "furniture", seal: "furniture", aside_text: "furniture",
+  footnote: "notes", vision_footnote: "notes",
+  image: "figures", chart: "figures",
+  display_formula: "equations", formula_number: "equations",
+  reference: "references", reference_content: "references",
+  content: "contents",
+};
 
 const LIGATURES = { "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "st", "ﬆ": "st" };
 
@@ -1339,17 +1376,22 @@ function readingOrderRows(items, w, body) {
   // certainly rather than read across both columns.
   // Set in from both margins, and only a little larger than the body: a
   // title across the gutter is far larger, and starts at the left margin.
-  const bodyItems = items.filter(it => Math.abs(it.size - body) <= body * 0.15);
-  const textLeft = Math.min(...bodyItems.map(it => it.x));
-  const textRight = Math.max(...bodyItems.map(it => it.x + (it.width || 0)));
-  const pull = it => it.size > body * 1.05 && it.size < body * 1.6 && it.x < gutter.mid && it.x + (it.width || 0) > gutter.mid &&
-    it.x > textLeft + body * 3 && it.x + (it.width || 0) < textRight - body * 3;
+  const pull = pullQuoteTest(items, gutter, body);
   if (items.some(pull)) {
     const out = readingOrderRowsWith(groupLines(items.filter(it => !pull(it)), body), gutter, body, tag);
     out.pulled = true;
     return out;
   }
   return readingOrderRowsWith(all, gutter, body, tag);
+}
+
+function pullQuoteTest(items, gutter, body) {
+  const bodyItems = items.filter(it => Math.abs(it.size - body) <= body * 0.15);
+  if (!bodyItems.length) return () => false;
+  const textLeft = Math.min(...bodyItems.map(it => it.x));
+  const textRight = Math.max(...bodyItems.map(it => it.x + (it.width || 0)));
+  return it => it.size > body * 1.05 && it.size < body * 1.6 && it.x < gutter.mid && it.x + (it.width || 0) > gutter.mid &&
+    it.x > textLeft + body * 3 && it.x + (it.width || 0) < textRight - body * 3;
 }
 
 // The band-and-column ordering itself, once a gutter is known.
@@ -1433,6 +1475,95 @@ function documentVocab(rows) {
   return { words, compounds };
 }
 
+// --- layout regions (only when the layout model ran) -------------------------
+// Each item goes to the smallest region holding its middle, since a model
+// often marks a block and the paragraphs inside it both.
+function assignRegions(items, regions, body) {
+  if (!regions || !regions.length) return items;
+  const pad = Math.max(1, body * 0.3);
+  return items.map(it => {
+    const cx = it.x + (it.width || 0) / 2, cy = it.y + it.size * 0.35;
+    let best = null, bestArea = Infinity;
+    for (const r of regions) {
+      if (cx < r.left - pad || cx > r.right + pad || cy < r.bottom - pad || cy > r.top + pad) continue;
+      const area = (r.right - r.left) * (r.top - r.bottom);
+      if (area < bestArea) { best = r; bestArea = area; }
+    }
+    return best ? { ...it, region: best } : it;
+  });
+}
+
+// Reading order of region boxes by recursive cuts: split at a vertical gap
+// clear down the whole block if there is one (columns: left before right),
+// else at a horizontal gap clear across it (top before bottom). A box
+// crossing the gutter, like a title or a figure, blocks the column split, so
+// the page is first cut into bands above and below it, as a reader would.
+// The model's own order column was tried and found to hop between columns.
+function xyCutOrder(boxes, body) {
+  const shrink = Math.max(1, body * 0.25);
+  const cut = (bs, lo, hi, gap) => {
+    const sorted = [...bs].sort((a, b) => lo(a) - lo(b));
+    let reach = -Infinity;
+    for (let i = 0; i < sorted.length - 1; i++) {
+      reach = Math.max(reach, hi(sorted[i]) - shrink);
+      if (lo(sorted[i + 1]) + shrink - reach >= gap) return [sorted.slice(0, i + 1), sorted.slice(i + 1)];
+    }
+    return null;
+  };
+  const go = bs => {
+    if (bs.length <= 1) return bs;
+    const v = cut(bs, b => b.left, b => b.right, body * 0.5);
+    if (v) return [...go(v[0]), ...go(v[1])];
+    const h = cut(bs, b => -b.top, b => -b.bottom, 0.5);
+    if (h) return [...go(h[0]), ...go(h[1])];
+    return [...bs].sort((a, b) => b.top - a.top || a.left - b.left);
+  };
+  return go(boxes);
+}
+
+// Read the page region by region, in reading order. Items the
+// model left outside every region join the nearest region still being read.
+// Returns null when too little of the text sits in a region for the model's
+// order to be trusted, and the page is then read by the rules alone.
+function regionOrderRows(items, body) {
+  const kept = [...new Set(items.map(it => it.region).filter(Boolean))];
+  const chars = it => it.str.trim().length;
+  const total = items.reduce((n, it) => n + chars(it), 0);
+  const inside = items.reduce((n, it) => n + (it.region ? chars(it) : 0), 0);
+  if (!kept.length || inside < total * 0.8) return null;
+  const dist = (it, r) => {
+    const cx = it.x + (it.width || 0) / 2, cy = it.y;
+    const dx = cx < r.left ? r.left - cx : cx > r.right ? cx - r.right : 0;
+    const dy = cy < r.bottom ? r.bottom - cy : cy > r.top ? cy - r.top : 0;
+    return Math.hypot(dx, dy);
+  };
+  const groups = new Map(kept.map(r => [r, []]));
+  for (const it of items) {
+    const r = it.region || kept.reduce((a, b) => (dist(it, b) < dist(it, a) ? b : a));
+    groups.get(r).push(it);
+  }
+  const order = xyCutOrder([...groups.keys()], body);
+  const blocks = order.map((r, k) => {
+    const rows = groupLines(groups.get(r), body);
+    return { r, k, rows, left: Math.min(...rows.map(x => x.x)), right: Math.max(...rows.map(x => x.right)) };
+  });
+  // Measure short lines and indents against the column, not one block: a
+  // block is often a single paragraph, too few lines to show where the
+  // column's edges are. Only blocks set to nearly the same measure count,
+  // since a column that narrows round a pull quote has two measures.
+  const sameMeasure = (a, b) =>
+    Math.abs(a.left - b.left) < body * 1.5 && Math.abs(a.right - b.right) < body * 1.5;
+  const out = [];
+  for (const b of blocks) {
+    const same = blocks.filter(o => o.r.label === "text" && sameMeasure(o, b));
+    const left = Math.min(b.left, ...same.map(o => o.left));
+    const right = Math.max(b.right, ...same.map(o => o.right));
+    for (const row of b.rows) { row.seg = "M" + b.k; row.left = left; row.colRight = right; row.label = b.r.label; }
+    out.push(...b.rows);
+  }
+  return out;
+}
+
 function pdfPagesToMarkdown(pages, opts = {}) {
   // Before anything else reads the text: every rule below that counts a digit,
   // recognises a folio or compares one line against another needs the
@@ -1459,10 +1590,59 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   const ligatures = ligaturePlan(
     pages.map(pg => pg.items.map(i => i.str).join(" ")).join(" ")
   );
-  const prepared = pages.map(pg => ({
-    ...pg,
-    rows: groupLines(mergeDropCaps(usableItems(pg.items, body, pg), body), body),
-  }));
+  // With the layout model on, text the model marks as a running head, page
+  // number, footnote, figure, equation or reference list goes here, before
+  // any rule sees it. Pages it did not run on are read by the rules alone.
+  const skipped = { figures: new Set(), equations: 0, references: new Set(), contents: new Set() };
+  const prepared = pages.map(pg => {
+    let items = usableItems(pg.items, body, pg);
+    if (pg.regions && pg.regions.length) {
+      items = assignRegions(items, pg.regions, body);
+      // The model's running heads and feet are trusted only where they sit in
+      // the margin band, with some confidence, and not set like a heading: it
+      // sometimes calls a chapter title at the top of a page a header, or a
+      // quotation low on a title page a footer.
+      const styled = new Map();
+      for (const it of items) {
+        if (!it.region) continue;
+        const st = styled.get(it.region) || { big: 0, all: 0 };
+        const n = it.str.trim().length;
+        st.all += n;
+        if (it.bold || it.size >= body * 1.15) st.big += n;
+        styled.set(it.region, st);
+      }
+      const furniture = r => {
+        if (r.label !== "header" && r.label !== "footer") return true;
+        const st = styled.get(r);
+        const inBand = r.label === "header" ? r.bottom >= pg.h * 0.8 : r.top <= pg.h * 0.2;
+        return inBand && r.score >= 0.6 && !(st && st.big >= st.all * 0.5);
+      };
+      items = items.filter(it => {
+        const why = it.region && furniture(it.region) && LAYOUT_SKIP[it.region.label];
+        if (why === "figures" || why === "references" || why === "contents") skipped[why].add(pg.page);
+        return !why;
+      });
+      const formulas = pg.regions.filter(r => r.label === "display_formula").length;
+      skipped.equations += formulas;
+    }
+    return { ...pg, rows: groupLines(mergeDropCaps(items, body), body) };
+  });
+  if (opts.onNote) {
+    const pagesOf = set => {
+      const ps = [...set].sort((a, b) => a - b);
+      return ps.length === 1 ? `page ${ps[0]}` : `${ps.length} pages (${ps[0]} to ${ps[ps.length - 1]})`;
+    };
+    if (skipped.references.size) opts.onNote(
+      `The layout model found a reference list on ${pagesOf(skipped.references)} and left it out. ` +
+      "Turn the layout model off to have it read.");
+    if (skipped.figures.size) opts.onNote(
+      `Text inside figures and charts on ${pagesOf(skipped.figures)} was left out.`);
+    if (skipped.equations) opts.onNote(
+      `${skipped.equations} displayed equation${skipped.equations === 1 ? " was" : "s were"} left out, ` +
+      "since read aloud they come out as a jumble of symbols.");
+    if (skipped.contents.size) opts.onNote(
+      `A table of contents on ${pagesOf(skipped.contents)} was left out.`);
+  }
 
   // --- running heads, running feet and folios -----------------------------
   // Anything living in the top or bottom margin band that recurs across the
@@ -1589,8 +1769,68 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   let pullQuotes = 0;
   for (const pg of prepared) {
     if (pg.drop) continue;
-    pg.rows = readingOrderRows(pg.rows.flatMap(r => r.items), pg.w, body);
+    const items = pg.rows.flatMap(r => r.items);
+    // The layout model's own order, where it covers the page. A pull quote is
+    // its own region there, so it is found and dropped the same way first.
+    let byRegion = null;
+    if (pg.regions && pg.regions.length) {
+      const gutter = findGutter(items, pg.w, body);
+      const pull = gutter ? pullQuoteTest(items, gutter, body) : () => false;
+      // A region that is mostly pull quote goes whole (its smaller attribution
+      // line with it); otherwise only the pull-quote lines go.
+      const share = new Map();
+      for (const it of items) {
+        if (!it.region) continue;
+        const s = share.get(it.region) || { pull: 0, all: 0 };
+        const n = it.str.trim().length;
+        s.all += n; if (pull(it)) s.pull += n;
+        share.set(it.region, s);
+      }
+      // The model also gives a pull quote away by where it sits: a narrow
+      // box of larger type across the middle of the page, with body text
+      // beside it on both sides.
+      const big = new Map();
+      for (const it of items) {
+        if (!it.region) continue;
+        const b = big.get(it.region) || { big: 0, all: 0 };
+        const n = it.str.trim().length;
+        b.all += n; if (it.size > body * 1.05 && it.size < body * 1.6) b.big += n;
+        big.set(it.region, b);
+      }
+      const regionsHere = [...big.keys()];
+      const besideBox = (r, side) => regionsHere.some(o => o !== r && o.label === "text" &&
+        o.bottom < r.top && o.top > r.bottom && (side < 0 ? o.right <= r.left + body : o.left >= r.right - body));
+      const floating = r => r.label === "text" && r.left < pg.w / 2 && r.right > pg.w / 2 &&
+        r.right - r.left < pg.w * 0.45 && big.get(r).big >= big.get(r).all * 0.6 &&
+        besideBox(r, -1) && besideBox(r, 1);
+      const pulledRegion = r => {
+        if (!r) return false;
+        const s = share.get(r);
+        return (!!s && s.pull >= s.all * 0.6) || floating(r);
+      };
+      const left = items.filter(it => !pull(it) && !pulledRegion(it.region));
+      byRegion = regionOrderRows(left, body);
+      if (byRegion && left.length < items.length) byRegion.pulled = true;
+    }
+    pg.rows = byRegion || readingOrderRows(items, pg.w, body);
     if (pg.rows.pulled) pullQuotes++;
+    if (byRegion) {
+      // The model marks a few lead-in words of a paragraph as a title now and
+      // then ("Additionally,"). A real heading is not followed by the rest of
+      // its own sentence.
+      for (let i = 0; i < pg.rows.length; i++) {
+        const r = pg.rows[i];
+        if (r.label !== "paragraph_title" && r.label !== "doc_title") continue;
+        let j = i;
+        while (j < pg.rows.length && pg.rows[j].label === r.label && pg.rows[j].seg === r.seg) j++;
+        const last = lineText(pg.rows[j - 1].items);
+        const after = j < pg.rows.length ? lineText(pg.rows[j].items) : "";
+        if (/[,;]$/.test(last) || /^\p{Ll}/u.test(after)) {
+          for (let k = i; k < j; k++) pg.rows[k].label = j < pg.rows.length ? pg.rows[j].label : "text";
+        }
+        i = j - 1;
+      }
+    }
     // Line pitch within a column: across a two-column page, rows sorted by
     // height alone interleave the columns and their spacing means nothing.
     const segs = new Map();
@@ -1698,7 +1938,8 @@ function pdfPagesToMarkdown(pages, opts = {}) {
       if (!text) return;
       const prev = i > 0 ? rows[i - 1] : null;
 
-      const level = levelOf(r.size) || (r.boldHeading ? boldLevelOf(text) : 0);
+      const level = levelOf(r.size) || (r.boldHeading ? boldLevelOf(text) : 0) ||
+        (r.label === "doc_title" ? 1 : r.label === "paragraph_title" ? boldLevelOf(text) : 0);
       if (level) {
         flush();
         // Consecutive lines of one heading become one heading, not several.
@@ -1714,11 +1955,19 @@ function pdfPagesToMarkdown(pages, opts = {}) {
       flushHeading();
 
       const marked = LIST_MARK.test(text);
-      if (marked) flush();
+      // A change of region type (body text to a caption, an abstract, a
+      // sidebar) always starts a new paragraph.
+      if (marked || (prev && prev.label !== r.label)) flush();
       else if (prev && para) {
         const sameSeg = prev.seg === r.seg;
         const next = rows[i + 1];
         const backOut = next && next.seg === r.seg && next.x < r.x - ind / 2;
+        // Inside the layout model's blocks a short line is weak evidence: the
+        // model already starts a block at each paragraph, and ragged-right
+        // text has short lines everywhere. There a short line ends a paragraph
+        // only where the sentence ends or the next line starts afresh.
+        const shortEnd = () => endsEarly(prev, r, body) &&
+          (!/^M/.test(prev.seg) || /(?:[.!?:]["'’”)]?|\))$/.test(para.trim()) || !/^[\p{Ll}(]/u.test(text.trim()));
         if (sameSeg) {
           const gap = prev.y - r.y;
           // First-line indent: further in than the line above, with the line
@@ -1744,7 +1993,14 @@ function pdfPagesToMarkdown(pages, opts = {}) {
           const marked2 = [prev, r].some(o => o.items.some(it => it.size < body * 0.8 && NOTE_MARK.test(it.str.trim())));
           const stretched = marked2 && runsOn && gap <= pitch * 1.9;
           if ((gap > pitch * 1.35 && !stretched) || gap < 0 || outdent ||
-              (!capWrap && (firstIndent || (endsEarly(prev, r, body) && !runsOn)))) flush();
+              (!capWrap && (firstIndent || (/^M/.test(prev.seg) ? shortEnd() : endsEarly(prev, r, body) && !runsOn)))) flush();
+        } else if (/^M/.test(prev.seg) && r.y < prev.y && prev.y - r.y < pitch * 4 &&
+                   Math.min(prev.colRight, r.colRight) - Math.max(prev.left, r.left) >
+                   Math.min(prev.colRight - prev.left, r.colRight - r.left) * 0.5) {
+          // The layout model's next block straight below in the same column:
+          // the model starts a block at a paragraph, so a new paragraph,
+          // unless the sentence plainly runs on.
+          if (paraIsList || /[.!?:]["'’”)]?$/.test(para.trim()) || shortEnd()) flush();
         } else {
           // The top of the next column: a new paragraph only if it is
           // indented there or the last line of the previous column stopped
@@ -1786,7 +2042,7 @@ function pdfPagesToMarkdown(pages, opts = {}) {
 }
 
 // The only part that touches pdfjs.
-async function pdfExtractPages(bytes, onProgress) {
+async function pdfExtractPages(bytes, onProgress, opts = {}) {
   const base = window.ZAB_PDFJS_BASE || PDFJS_BASE;
   let lib;
   try {
@@ -1799,8 +2055,16 @@ async function pdfExtractPages(bytes, onProgress) {
   }
   lib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.mjs";
 
-  const doc = await lib.getDocument({ data: bytes }).promise;
+  // Drawing pages for the layout model needs pdf.js's image decoders and
+  // standard fonts, or JPEG 2000 pictures and some fonts come out blank.
+  // Text extraction doesn't, so with the switch off nothing changes.
+  const root = window.ZAB_PDFJS_ASSETS || new URL("../", base).href;
+  const docOpts = opts.layout
+    ? { data: bytes, wasmUrl: root + "wasm/", standardFontDataUrl: root + "standard_fonts/" }
+    : { data: bytes };
+  const doc = await lib.getDocument(docOpts).promise;
   const pages = [];
+  let layoutFailed = false;
   for (let n = 1; n <= doc.numPages; n++) {
     const page = await doc.getPage(n);
     const vp = page.getViewport({ scale: 1 });
@@ -1829,9 +2093,168 @@ async function pdfExtractPages(bytes, onProgress) {
         };
       }),
     });
+    if (opts.layout && !layoutFailed) {
+      try {
+        pages[pages.length - 1].regions = await opts.layout.detect(page);
+      } catch (e) {
+        layoutFailed = true;
+        console.error(e);
+        if (opts.onNote) opts.onNote(
+          `The layout model stopped working on page ${n} (${e.message || e}), so from there on ` +
+          "the pages were read by the usual rules alone.");
+      }
+    }
     if (onProgress) onProgress(n, doc.numPages);
   }
   return pages;
+}
+
+/* ---- the optional layout model ---- *
+ * Loaded only when the switch is on. The model file is kept in its own
+ * Cache Storage entry, so the first PDF downloads it and later ones don't.
+ * Tests hand in their own engine, model bytes and canvas through
+ * window.ZAB_ORT, window.ZAB_LAYOUT_MODEL and window.ZAB_CANVAS. */
+
+async function layoutModelBytes(onStatus) {
+  if (window.ZAB_LAYOUT_MODEL) return window.ZAB_LAYOUT_MODEL;
+  let cache = null;
+  try { cache = await caches.open(LAYOUT_CACHE); } catch (_) { cache = null; }
+  let saved;
+  try { saved = cache ? await cache.match(LAYOUT_MODEL_URL) : undefined; } catch (_) { saved = undefined; }
+  if (saved) return new Uint8Array(await saved.arrayBuffer());
+
+  let res;
+  try {
+    res = await fetch(LAYOUT_MODEL_URL);
+  } catch (e) {
+    throw new Error("Could not download the layout model from huggingface.co. " + e.message);
+  }
+  if (!res.ok) throw new Error(`Could not download the layout model (HTTP ${res.status}).`);
+  const total = Number(res.headers.get("content-length")) || LAYOUT_MODEL_BYTES;
+  const parts = [];
+  let got = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    if (onStatus) onStatus({ kind: "download", got, total });
+  }
+  const bytes = new Uint8Array(got);
+  let at = 0;
+  for (const part of parts) { bytes.set(part, at); at += part.length; }
+  if (cache) {
+    try {
+      await cache.put(LAYOUT_MODEL_URL, new Response(bytes, { headers: {
+        "content-type": "application/octet-stream", "content-length": String(got),
+      } }));
+    } catch (_) { /* not saving means downloading again next time, nothing worse */ }
+  }
+  return bytes;
+}
+
+async function layoutModelSaved() {
+  try {
+    const cache = await caches.open(LAYOUT_CACHE);
+    return !!(await cache.match(LAYOUT_MODEL_URL));
+  } catch (_) { return false; }
+}
+
+async function forgetLayoutModel() {
+  try { await caches.delete(LAYOUT_CACHE); } catch (_) { /* nothing saved, or no storage */ }
+}
+
+let layoutPromise = null;
+function loadLayoutModel(onStatus) {
+  if (!layoutPromise) {
+    layoutPromise = makeLayoutModel(onStatus).catch(e => { layoutPromise = null; throw e; });
+  }
+  return layoutPromise;
+}
+
+async function makeLayoutModel(onStatus) {
+  let ort = window.ZAB_ORT;
+  let gpu = false;
+  if (!ort) {
+    try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch (_) { gpu = false; }
+    try {
+      ort = await import(/* @vite-ignore */ ORT_BASE + (gpu ? "ort.webgpu.min.mjs" : "ort.wasm.min.mjs"));
+    } catch (e) {
+      throw new Error("Could not load the layout model's engine from cdn.jsdelivr.net. " + e.message);
+    }
+    ort.env.wasm.wasmPaths = ORT_BASE;
+    ort.env.wasm.numThreads = globalThis.crossOriginIsolated
+      ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+    // Without a graphics chip it runs on the processor, seconds a page: in a
+    // worker of its own, so the page stays responsive meanwhile.
+    if (!gpu) ort.env.wasm.proxy = true;
+  }
+  const bytes = await layoutModelBytes(onStatus);
+  if (onStatus) onStatus({ kind: "starting" });
+  // An engine handed in by a test picks its own execution provider.
+  const on = eps => (window.ZAB_ORT ? {} : { executionProviders: eps });
+  let session;
+  try {
+    session = await ort.InferenceSession.create(bytes, on(gpu ? ["webgpu", "wasm"] : ["wasm"]));
+  } catch (e) {
+    if (!gpu) throw e;
+    gpu = false;
+    session = await ort.InferenceSession.create(bytes, on(["wasm"]));
+  }
+  return { gpu, detect: page => layoutDetect(ort, session, page) };
+}
+
+// Draw the page into an 800 x 800 picture (stretched, as the model was
+// trained), run the model, and turn its boxes back into page coordinates.
+async function layoutDetect(ort, session, page) {
+  const S = LAYOUT_SIZE;
+  const vp = page.getViewport({ scale: 1 });
+  const canvas = window.ZAB_CANVAS ? window.ZAB_CANVAS(S, S)
+    : typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(S, S)
+    : Object.assign(document.createElement("canvas"), { width: S, height: S });
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, S, S);
+  await page.render({
+    canvasContext: ctx, viewport: vp,
+    transform: [S / vp.width, 0, 0, S / vp.height, 0, 0],
+  }).promise;
+  const px = ctx.getImageData(0, 0, S, S).data;
+  const n = S * S;
+  const image = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) {
+    image[i] = px[4 * i] / 255;
+    image[n + i] = px[4 * i + 1] / 255;
+    image[2 * n + i] = px[4 * i + 2] / 255;
+  }
+  const name = session.outputNames[0];
+  const out = await session.run({
+    im_shape: new ort.Tensor("float32", new Float32Array([S, S]), [1, 2]),
+    image: new ort.Tensor("float32", image, [1, 3, S, S]),
+    scale_factor: new ort.Tensor("float32", new Float32Array([1, 1]), [1, 2]),
+  }, [name]);
+  return layoutRegions(out[name].data, vp);
+}
+
+// The model's rows are [class, score, x1, y1, x2, y2, order] in picture
+// pixels, y down; the smaller the order value, the earlier it is read.
+function layoutRegions(det, vp) {
+  const S = LAYOUT_SIZE;
+  const regions = [];
+  for (let k = 0; k + 6 < det.length; k += 7) {
+    const score = det[k + 1];
+    const label = LAYOUT_LABELS[Math.round(det[k])];
+    if (!(score >= LAYOUT_THRESHOLD) || !label) continue;
+    const [ax, ay] = vp.convertToPdfPoint(det[k + 2] / S * vp.width, det[k + 3] / S * vp.height);
+    const [bx, by] = vp.convertToPdfPoint(det[k + 4] / S * vp.width, det[k + 5] / S * vp.height);
+    regions.push({
+      label, score, order: det[k + 6],
+      left: Math.min(ax, bx), right: Math.max(ax, bx),
+      bottom: Math.min(ay, by), top: Math.max(ay, by),
+    });
+  }
+  return regions;
 }
 
 function looksScanned(pages) {
@@ -1839,8 +2262,8 @@ function looksScanned(pages) {
   return pages.length > 0 && chars < pages.length * 20;
 }
 
-async function pdfToMarkdown(bytes, onProgress, onNote) {
-  const pages = await pdfExtractPages(bytes, onProgress);
+async function pdfToMarkdown(bytes, onProgress, onNote, opts = {}) {
+  const pages = await pdfExtractPages(bytes, onProgress, { layout: opts.layout, onNote });
   if (looksScanned(pages)) {
     throw new Error(
       "This PDF has no text layer, so it is almost certainly scanned images. " +
@@ -2536,6 +2959,7 @@ const els = {
   maxChunk: $("maxChunk"),
   device: $("device"), dtype: $("dtype"), code: $("code"), tables: $("tables"),
   numberLists: $("numberLists"), preview: $("preview"),
+  pdfLayout: $("pdfLayout"), pdfLayoutStatus: $("pdfLayoutStatus"), forgetLayout: $("forgetLayout"),
   previewVoice: $("previewVoice"), previewAudio: $("previewAudio"),
   go: $("go"), cancel: $("cancel"), bar: $("bar"), barWrap: $("barWrap"), log: $("log"),
   results: $("results"), tracks: $("tracks"), dlAll: $("dlAll"), dlZip: $("dlZip"),
@@ -2598,20 +3022,59 @@ function loadSettings() {
   if (!saved) return;
   for (const f of SETTINGS_FIELDS) if (saved[f] != null) els[f].value = saved[f];
   if (typeof saved.numberLists === "boolean") els.numberLists.checked = saved.numberLists;
+  if (typeof saved.pdfLayout === "boolean") els.pdfLayout.checked = saved.pdfLayout;
   pendingVoice = saved.voice || null;
 }
 function saveSettings() {
-  const out = { numberLists: els.numberLists.checked };
+  const out = { numberLists: els.numberLists.checked, pdfLayout: els.pdfLayout.checked };
   for (const f of SETTINGS_FIELDS) out[f] = els[f].value;
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(out)); } catch { /* private mode, quota, etc. */ }
 }
 try { loadSettings(); } catch { /* corrupt storage shouldn't block the page loading */ }
-for (const f of [...SETTINGS_FIELDS, "numberLists"]) {
+for (const f of [...SETTINGS_FIELDS, "numberLists", "pdfLayout"]) {
   // "input" too, not just "change": speed is free-typed and native `change`
   // only fires on blur, so typing a value and closing the tab without
   // clicking away would otherwise lose it.
   els[f].addEventListener("input", saveSettings);
   els[f].addEventListener("change", saveSettings);
+}
+
+/* ---- the layout model switch ---- */
+
+async function refreshLayoutStatus() {
+  const saved = await layoutModelSaved();
+  els.forgetLayout.classList.toggle("hidden", !saved);
+  els.pdfLayoutStatus.textContent = !els.pdfLayout.checked ? "" :
+    (saved ? "The model is saved on this device. "
+           : "The first PDF downloads the model once (about 125 MB) and keeps it. ") +
+    "It looks at a picture of each page to leave out running heads, footnotes, text inside figures " +
+    "and the reference list, and to read columns in order. Reading a PDF takes longer with it on, " +
+    "up to several seconds a page.";
+}
+els.pdfLayout.addEventListener("change", refreshLayoutStatus);
+els.forgetLayout.addEventListener("click", async () => {
+  await forgetLayoutModel();
+  refreshLayoutStatus();
+});
+refreshLayoutStatus();
+
+// The layout model, if the switch is on and it loads. If it doesn't, the PDF
+// is still read, by the rules alone, and the note says why.
+async function pdfLayoutFor(say, onNote) {
+  if (!els.pdfLayout.checked) return null;
+  try {
+    return await loadLayoutModel(st => {
+      if (st.kind === "download") {
+        say(`Downloading the layout model — ${Math.round(st.got / 1048576)} of ${Math.round(st.total / 1048576)} MB`);
+      } else if (st.kind === "starting") say("Starting the layout model…");
+    });
+  } catch (e) {
+    console.error(e);
+    onNote(`The layout model could not be loaded (${e.message || e}), so this PDF was read by the usual rules alone.`);
+    return null;
+  } finally {
+    refreshLayoutStatus();
+  }
 }
 
 function log(msg) { els.log.textContent = msg; }
@@ -2742,9 +3205,9 @@ async function convertQueueItem(item, bytesPromise) {
   renderQueue();
   try {
     if (item.kind === "pdf") {
-      item.markdown = await pdfToMarkdown(await bytesPromise, () => {}, note => {
-        item.note = note;
-      });
+      const onNote = note => { item.note = item.note ? item.note + " " + note : note; };
+      const layout = await pdfLayoutFor(() => {}, onNote);
+      item.markdown = await pdfToMarkdown(await bytesPromise, () => {}, onNote, { layout });
     } else if (item.kind === "epub") {
       const { markdown, title } = await epubToMarkdown(await bytesPromise);
       item.markdown = markdown;
@@ -2805,10 +3268,11 @@ async function loadSingleFile(f) {
     const bytes = new Uint8Array(await f.arrayBuffer());
     if (kind === "pdf") {
       const notes = [];
+      const layout = await pdfLayoutFor(log, note => notes.push(note));
       els.md.value = await pdfToMarkdown(bytes, (n, total) => {
         progress(n / total);
-        log(`Reading the PDF — page ${n} of ${total}`);
-      }, note => notes.push(note));
+        log(`Reading the PDF${layout ? " with the layout model" : ""} — page ${n} of ${total}`);
+      }, note => notes.push(note), { layout });
       log("PDF converted. Check the text below before generating: headings, " +
           "running heads and footnotes are guessed, so fix anything wrong here." +
           (notes.length ? " " + notes.join(" ") : ""));
@@ -3961,7 +4425,7 @@ window.ZAB = {
   MIN_SECTION_WORDS, wordCount, mergeShortSections, sectionsWithText,
   WORDS_PER_MINUTE, splitLongSections,
   makeModelCache, installModelCache, assetBytes, assetUrl, importAsset,
-  pdfPagesToMarkdown, pdfExtractPages, pdfToMarkdown, looksScanned,
+  pdfPagesToMarkdown, pdfExtractPages, pdfToMarkdown, looksScanned, layoutRegions,
   isPrivateUse, codeRuns, digitPlan, decodePages, glyphShiftPlan, applyGlyphShift, looksLetterspaced, rejoinSpacedText,
   bodySize, groupLines, lineText, normalizeGlyphs,
   itemGeometry, isUpright, repairLigatures, ligaturePlan, applyLigatures,

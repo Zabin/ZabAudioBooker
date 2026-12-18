@@ -524,6 +524,48 @@ step({
   },
 });
 
+step({
+  id: "pdf-glyph-shift", title: "PDF fonts that store glyph numbers are decoded; stacked running heads are removed",
+  why: "Automated: a synthetic font whose letters sit 29 codes low (as old Windows print-to-PDF fonts do), and a three-line running head repeated on every page well below the usual margin band.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, glyphShiftPlan } = appWin.ZAB;
+    const it = (str, x, y, size = 10, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+    const low = s => [...s].map(ch => String.fromCharCode(ch.charCodeAt(0) - 29)).join("");
+
+    // 1. A font whose every character sits 29 codes low reads again; an
+    //    ordinary font beside it is left alone.
+    const sentence = "The forge is the fundamental tool of the blacksmith.";
+    const page = { page: 1, w: 612, h: 792, items: [
+      it(low(sentence), 60, 700, 10, { font: "f1" }),
+      it(low("It heats the metal to make it soft and workable."), 60, 680, 10, { font: "f1" }),
+      it("An ordinary line in another font, ending here.", 60, 640, 10, { font: "f2" }),
+    ] };
+    assertEqual(glyphShiftPlan([page]).get("f1"), 29, "the shifted font's distance should be found");
+    assertTrue(!glyphShiftPlan([page]).has("f2"), "an ordinary font should not be shifted");
+    const notes = [];
+    const md = pdfPagesToMarkdown([page], { bodySize: 10, onNote: n => notes.push(n) });
+    assertMatch(md, /The forge is the fundamental tool of the blacksmith\./, "shifted text should be decoded");
+    assertMatch(md, /An ordinary line in another font, ending here\./, "ordinary text should be unchanged");
+    assertTrue(notes.some(n => /numbered shapes/.test(n)), "decoding by position should be reported");
+
+    // 2. A running head of three lines, the lowest well below the usual top
+    //    band, repeated on every page, is furniture; the body is read whole
+    //    across the page break.
+    const pages = [1, 2, 3, 4].map(n => ({ page: n, w: 612, h: 792, items: [
+      it("Gas Forge Construction Manual", 168, 732, 20),
+      it("by A. Smith, copyright 2007", 198, 709, 14),
+      it("www.example.com", 225, 693, 14),
+      it(n === 1 ? "The benefits of the propane forge are that it is easy on and" : `page ${n} body text that runs to the full width of the column.`, 60, 600),
+      it(n === 1 ? "easy off, and faster to start up than any coal fire" : "A second line on the page that also ends in a full stop here.", 60, 588),
+    ] }));
+    const md2 = pdfPagesToMarkdown(pages, { bodySize: 10 });
+    assertTrue(!/Construction Manual|copyright 2007|example\.com/.test(md2), "a stacked running head should be left out");
+    return "a glyph-number font decoded and reported; a three-line running head removed";
+  },
+});
+
 group("Encoding & containers — instant, synthetic audio");
 
 step({

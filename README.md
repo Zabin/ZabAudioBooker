@@ -260,6 +260,19 @@ that climbs by one a page. If they don't, nothing is guessed — the glyphs are
 dropped and you are told how many, so you know to look. (A document too short to
 use all ten digits gets no mapping either, for the same reason.)
 
+**Fonts that store glyph numbers.** Some old Windows print-to-PDF files embed
+fonts (named `MSTT…`) with no character map, so each letter arrives as its glyph
+number, a fixed distance below the real character: "The" comes out as `7KH`, and
+the space between words is a control code. A font whose text is full of one
+control code where spaces belong is shifted back by that distance, and the
+message under the box says so.
+
+**Running heads several lines deep.** A manual that repeats its title, author
+and web address at the top of every page puts the last of those lines below the
+usual margin band. Up to three lines set close together from the very top or
+bottom edge are also treated as furniture once the same line sits at the same
+height on several pages.
+
 **Letterspaced small caps.** Running heads and section headings are often set
 `I N T R O D U C T I O N`, and those spaces are really in the PDF's text, not an
 artefact of the geometry — read aloud it is twelve letter names. A line whose

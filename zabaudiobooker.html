@@ -857,6 +857,59 @@ function digitPlan(pages) {
 // in the text hides the gap from the person proofreading the Markdown box.
 // Geometry is deliberately untouched — the glyph still occupied its width on
 // the page, which is what the line-joining gaps are measured against.
+// Fonts embedded with no character map by some old PostScript drivers (the
+// "MSTT" fonts of Windows print-to-PDF) hand out glyph numbers in place of
+// characters: every letter comes out a fixed distance below where it belongs,
+// so "The" reads "7KH" and the space between words is a control code. Each such
+// font is found by that control code standing where spaces should, and the
+// distance is the one that turns its commonest low code into a space. Judged per
+// font, because the same file usually has ordinary fonts beside it.
+function glyphShiftPlan(pages) {
+  const stats = new Map();
+  for (const pg of pages) for (const it of pg.items) {
+    if (!it.font) continue;
+    const st = stats.get(it.font) || { total: 0, ctrl: 0, spaces: 0, low: new Map() };
+    for (const ch of it.str) {
+      const c = ch.codePointAt(0);
+      st.total++;
+      if (c === 32) st.spaces++;
+      if (c >= 1 && c < 32) { st.ctrl++; st.low.set(c, (st.low.get(c) || 0) + 1); }
+    }
+    stats.set(it.font, st);
+  }
+  const plan = new Map();
+  for (const [font, st] of stats) {
+    if (st.total < 20 || st.ctrl < st.total * 0.08 || st.spaces > st.ctrl) continue;
+    const common = [...st.low].sort((a, b) => b[1] - a[1])[0][0];
+    const shift = 32 - common;
+    // The shifted text must read like words: spaces at a word-like rate.
+    const share = st.low.get(common) / st.total;
+    if (shift > 0 && share > 0.06 && share < 0.35) plan.set(font, shift);
+  }
+  return plan;
+}
+
+function applyGlyphShift(pages, plan) {
+  if (!plan.size) return { pages, fixed: 0 };
+  let fixed = 0;
+  const out = pages.map(pg => ({
+    ...pg,
+    items: pg.items.map(it => {
+      const shift = plan.get(it.font);
+      if (!shift) return it;
+      fixed += it.str.length;
+      const str = [...it.str].map(ch => {
+        // A real space in such a font is still a space.
+        if (ch === " ") return ch;
+        const c = ch.codePointAt(0) + shift;
+        return c >= 32 && c < 127 ? String.fromCharCode(c) : "";
+      }).join("");
+      return { ...it, str };
+    }),
+  }));
+  return { pages: out, fixed };
+}
+
 function decodePages(pages, plan) {
   let dropped = 0;
   const decoded = pages.map(pg => ({
@@ -1332,6 +1385,14 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   // Before anything else reads the text: every rule below that counts a digit,
   // recognises a folio or compares one line against another needs the
   // document's digits to be digits.
+  const shifted = applyGlyphShift(pages, glyphShiftPlan(pages));
+  pages = shifted.pages;
+  if (shifted.fixed && opts.onNote) {
+    opts.onNote(
+      "Some of this PDF's text is in a font that stores letters as numbered shapes rather than " +
+      "characters, so it was decoded by position. Check the text below for odd letters or symbols."
+    );
+  }
   const decoded = decodePages(pages, digitPlan(pages));
   pages = decoded.pages;
   if (decoded.dropped && opts.onNote) {
@@ -1358,6 +1419,45 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   for (const pg of prepared) {
     pg.pitch = pagePitch(pg.rows, body);
     pg.candidates = furnitureCandidates(pg.rows, pg.h, pg.pitch);
+    // A running head can be a stack of lines (title, author, web address)
+    // reaching well below the fixed band. Up to three lines set close together
+    // from the very top or bottom of the page, inside its top or bottom fifth,
+    // count too, but only once the same line is seen at the same height on
+    // several pages, and only from the edge inwards.
+    const n = pg.rows.length;
+    const run = (from, step, inside, edge) => {
+      const out = [];
+      for (let i = from, k = 0; k < 3 && i >= 0 && i < n; i += step, k++) {
+        const r = pg.rows[i];
+        if (k === 0 ? !edge(r) : !inside(r) || Math.abs(pg.rows[i - step].y - r.y) > Math.min(pg.pitch * 2.5, body * 3)) break;
+        out.push(r);
+      }
+      return out;
+    };
+    pg.stackTop = run(0, 1, r => r.y >= pg.h * 0.8, r => r.y >= pg.h * 0.88);
+    pg.stackBottom = run(n - 1, -1, r => r.y <= pg.h * 0.2, r => r.y <= pg.h * 0.12);
+    pg.stack = new Set([...pg.stackTop, ...pg.stackBottom]);
+  }
+  const stackKey = r => {
+    const key = furnitureKey(lineText(r.items));
+    return key && `${key}@${Math.round(r.y / 6)}`;
+  };
+  const stackCount = new Map();
+  for (const pg of prepared) {
+    for (const k of new Set([...pg.stack].map(stackKey).filter(Boolean))) stackCount.set(k, (stackCount.get(k) || 0) + 1);
+  }
+  const stackRecurring = new Set(
+    [...stackCount].filter(([, n]) => n >= Math.max(3, prepared.length * 0.25)).map(([k]) => k)
+  );
+  for (const pg of prepared) {
+    const gone = new Set();
+    for (const side of [pg.stackTop, pg.stackBottom]) {
+      for (const r of side) {
+        if (!stackRecurring.has(stackKey(r)) && !pg.candidates.has(r)) break;
+        if (stackRecurring.has(stackKey(r))) gone.add(r);
+      }
+    }
+    if (gone.size) pg.rows = pg.rows.filter(r => !gone.has(r));
   }
 
   const bandCount = new Map();
@@ -1653,6 +1753,7 @@ async function pdfExtractPages(bytes, onProgress) {
           str: i.str, x: i.transform[4], y: i.transform[5],
           size: g.size, rot: g.rot, width: i.width || 0,
           bold: BOLD_FONT.test(fontNames[i.fontName] || ""),
+          font: i.fontName || "",
         };
       }),
     });
@@ -3789,7 +3890,7 @@ window.ZAB = {
   WORDS_PER_MINUTE, splitLongSections,
   makeModelCache, installModelCache, assetBytes, assetUrl, importAsset,
   pdfPagesToMarkdown, pdfExtractPages, pdfToMarkdown, looksScanned,
-  isPrivateUse, codeRuns, digitPlan, decodePages, looksLetterspaced, rejoinSpacedText,
+  isPrivateUse, codeRuns, digitPlan, decodePages, glyphShiftPlan, applyGlyphShift, looksLetterspaced, rejoinSpacedText,
   bodySize, groupLines, lineText, normalizeGlyphs,
   itemGeometry, isUpright, repairLigatures, ligaturePlan, applyLigatures,
   pagePitch, furnitureCandidates,

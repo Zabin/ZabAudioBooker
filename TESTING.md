@@ -23,7 +23,7 @@ judge.
 ## Why this needs your testing
 
 The automated tests cover the parts that can run without a network connection:
-52 assertions in `selftest.html` over Markdown parsing, chapter splitting and
+70 assertions in `selftest.html` over Markdown parsing, chapter splitting and
 max-chunk-length splitting, PDF and EPUB conversion, the WAV encoder, error
 handling and the interface. Those all pass.
 
@@ -32,9 +32,14 @@ end-to-end here. Real PDFs were generated with running heads, folios,
 superscript references, footnote blocks and an index, converted, and asserted
 against — and the private-use digit recovery and letterspaced-small-caps
 rejoining were both written against a real Cambridge University Press journal
-article and checked through the actual app. What that does not cover is real
-books at large, which are messier than any one article or a fixture I wrote
-myself.
+article and checked through the actual app. The reading-order, paragraph and
+heading rules were then tuned against ten real documents (Space Force doctrine
+publications, a two-page-spread capstone document, two journal articles and an
+OCR'd book chapter), by counting paragraphs that break mid-sentence and
+comparing the words kept against a second extractor. Those documents are not in
+this repository; the `pdf-layout` self-test step holds synthetic pages with the
+same layouts. What that does not cover is real books at large, which are
+messier than any handful of documents or a fixture I wrote myself.
 
 If numbers go missing from a converted PDF, that is the private-use case: check
 the message under the text box, which says how many glyphs could not be read.

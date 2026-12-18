@@ -190,6 +190,9 @@ What it strips, none of which you want read aloud:
 | Footnote markers | Small glyphs riding above the baseline, digits or `* † ‡ § ¶` |
 | Footnote text | Small print sitting below the last full-size line on its page |
 | Index and contents pages | Pages mostly made of "entry, 12, 45" lines or dot leaders |
+| Tables of figures | Two or more consecutive lines that are mostly numbers (you are told how many) |
+| Pull quotes | Text a little larger than the body, set across the gutter of a two-column page (you are told) |
+| Hidden metadata | Text set at a third of the body size or less, or placed off the page |
 | Unreadable glyphs | Private-use codepoints the file gives no mapping for, once digits have been recovered (see below) |
 
 A title page that sets the title, subtitle and byline in different sizes can
@@ -204,6 +207,37 @@ between them merge the same way.
 It also reflows wrapped lines back into paragraphs, rejoins words broken across
 a line by a hyphen, and promotes larger type to headings, which then feed the
 chapter splitter for free.
+
+**Reading order.** A two-column page is read one column at a time: the gutter
+is found as a vertical strip no body text crosses, and a title or caption
+running across both columns splits the page into bands, each read left column
+then right. A boxed sidebar beside full-width text is found the same way over
+just the stretch of page it occupies, and read on its own instead of line by
+line between the body's.
+
+**Paragraphs.** A line only ends its paragraph if it stops short (the next
+line's first word would have fitted), if a gap opens, or if the next line is
+indented the way a paragraph's first line is. Every other line break is a wrap,
+however the lines are set: a hanging indent, an indented block, a bullet list
+(each bullet becomes one Markdown list item), the short lines wrapped round a
+drop cap or a box. This matters more than it looks, because the voice puts a
+full stop on every paragraph, so a paragraph broken mid-sentence is heard as
+two sentences.
+
+**Headings.** Many documents set headings in bold at body size, so the font's
+own name is read (`TimesNewRomanPS-BoldMT`), and a bold line set apart above
+and below becomes a heading. Larger type only counts as a heading size if it is
+rare in the document, which keeps an OCR scan whose body wobbles between sizes
+from turning every paragraph into a chapter. A heading broken over two lines
+is joined back into one.
+
+**Hyphens.** A word broken at the line end is joined (`sustain-` + `ment`), but
+a compound keeps its hyphen when the document shows it unbroken elsewhere
+(`decision-making`), when the first half is a prefix like `multi-` or `non-`,
+or when both halves are words the document uses on their own.
+
+**Drop caps.** A first letter set several lines tall is put back on the front
+of its word, so "he inaugural" is read as "The inaugural".
 
 Some older typesetting maps ligature glyphs onto `ª` and `º`, so "financial"
 arrives as "ªnancial" and a voice reads gibberish. That is repaired, but only
@@ -233,9 +267,11 @@ words are nearly all one letter long is rejoined into words. The judgement is
 made per line rather than per word, because a letterspaced `O N` is
 indistinguishable from an ordinary short word on its own.
 
-Limits worth knowing. **Two-column layouts will come out scrambled**, because
-lines are grouped by vertical position and a two-column page interleaves them.
-Tables, equations and figure captions read poorly. A scanned PDF has no text
+Limits worth knowing. Three or more columns, and pages where text flows round
+a figure, can still come out in the wrong order. Equations, figure labels and
+captions read poorly, and a References section is read in full. A line set in
+small caps is put back into ordinary case, which can leave a proper noun in
+lower case ("Silence is not golden: motivating Employee voice"). A scanned PDF has no text
 layer at all; that is detected and refused with an explanation rather than
 producing silence. For anything pathological, run it through
 [Marker](https://github.com/datalab-to/marker),

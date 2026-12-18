@@ -938,8 +938,56 @@ function bodySize(pages) {
 // text is dropped with them: in a book or article the body runs horizontally,
 // and what does not is furniture, most often a download stamp set down the
 // margin. Items with no rot recorded count as upright.
-function usableItems(items) {
-  return items.filter(it => it.str && it.str.trim() !== "" && isUpright(it));
+function usableItems(items, body = 0, pg = null) {
+  return items.filter(it => it.str && it.str.trim() !== "" && isUpright(it) &&
+    // Hidden metadata some publishers stamp into the margin at 1pt, and
+    // anything placed off the page entirely, is never meant to be read.
+    !(body && it.size < body * 0.35) &&
+    !(pg && (it.x > pg.w || it.x + (it.width || 0) < 0 || it.y < 0 || it.y > pg.h)));
+}
+
+// A drop cap: the first letter of a chapter set two or three lines tall at
+// the head of the paragraph. On its own it becomes a line of its own (or a
+// "heading"), and the word it begins is read without it ("he inaugural").
+// Put it back on the front of the top line beside it.
+function mergeDropCaps(items, body) {
+  const caps = items.filter(it => it.size > body * 1.8 && /^\p{Lu}$/u.test(it.str.trim()));
+  if (!caps.length) return items;
+  const gone = new Set();
+  const out = items.map(it => ({ ...it }));
+  for (const cap of caps) {
+    const right = cap.x + (cap.width || 0);
+    const beside = out.filter(it => !gone.has(it) && it.str.trim() &&
+      Math.abs(it.size - body) <= body * 0.25 &&
+      it.x >= right - 2 && it.x <= right + body * 2 &&
+      it.y >= cap.y - 1 && it.y <= cap.y + cap.size * 0.9);
+    if (!beside.length) continue;
+    // The lines wrapped round the cap are short and set in, which the
+    // paragraph rules would otherwise take for a new paragraph each.
+    for (const it of beside) it.besideCap = true;
+    const top = beside.reduce((a, b) => (b.y > a.y ? b : a));
+    top.width = (top.width || 0) + (top.x - cap.x);
+    top.x = cap.x;
+    top.str = cap.str.trim() + top.str;
+    gone.add(out[items.indexOf(cap)]);
+  }
+  return out.filter(it => !gone.has(it));
+}
+
+// Running heads compared without their page numbers, wherever they sit.
+function furnitureKey(text) {
+  const key = text.toLowerCase().replace(/\d+/g, "#").trim();
+  // A bare folio stays "#"; otherwise the folio's end of the line is dropped.
+  return key.replace(/^[#\s]+|[#\s]+$/g, "").trim() || key;
+}
+
+// Two running-head keys that differ by at most one word in five.
+function nearKey(a, b) {
+  const wa = a.split(/\s+/), wb = b.split(/\s+/);
+  if (wa.length < 4 || Math.abs(wa.length - wb.length) > 1) return false;
+  const sb = new Set(wb);
+  const shared = wa.filter(w => sb.has(w)).length;
+  return shared >= Math.max(wa.length, wb.length) * 0.8;
 }
 
 // Group a page's items into visual lines. Items arrive in paint order, not
@@ -964,6 +1012,11 @@ function groupLines(items, body) {
     const main = r.items.filter(i => i.size >= r.size * 0.9);
     r.y = median((main.length ? main : r.items).map(i => i.y));
     r.x = Math.min(...r.items.map(i => i.x));
+    r.right = Math.max(...r.items.map(i => i.x + (i.width || 0)));
+    // Bold only if every item carrying letters is, so one bold word in a
+    // sentence never makes the sentence a heading.
+    const lettered = r.items.filter(i => /\p{L}/u.test(i.str));
+    r.bold = lettered.length > 0 && lettered.every(i => i.bold);
   }
   return rows.sort((a, b) => b.y - a.y);
 }
@@ -1022,6 +1075,259 @@ function furnitureCandidates(rows, pageHeight, pitch) {
 const INDEX_LINE = /[,.]\s*\d+(\s*[,–-]\s*\d+)*\s*$/;
 const DOT_LEADER = /\.\s?\.\s?\./;
 
+// A line that opens a list item: a bullet glyph, or an enumerator such as
+// "1.", "2)", "(a)", "b." or "iv." followed by a space. Each one starts a new
+// item even when the typesetter left no extra space above it.
+const BULLET_GLYPHS = "•●○◦▪■□‣∙·⁃➢➤►▶✓✔❖–—";
+const LIST_MARK = new RegExp(
+  `^(?:[${BULLET_GLYPHS}]|\\(?(?:\\d{1,2}|[a-z]|[ivx]{1,4})[.)])(?:\\s|$)`
+);
+const BULLET_ONLY = new RegExp(`^[${BULLET_GLYPHS}]\\s*`);
+
+// Weight is the one thing pdf.js text items do not carry, so pdfExtractPages
+// reads it off the embedded font's real name ("ABCDEF+Arial-BoldMT").
+const BOLD_FONT = /bold|black|heavy|semibold|demi|[-,]bd\b/i;
+
+// Chapter-like headings rank above the rest when weight is the only signal.
+const CHAPTER_HEAD = /^(chapter|part|appendix|annex|section|book)\b/i;
+
+// Prefixes that keep their hyphen when a line break falls straight after it:
+// "multi-" + "domain" is "multi-domain", not "multidomain".
+const KEEP_HYPHEN_PREFIX = new Set([
+  "multi", "non", "self", "cross", "inter", "intra", "counter", "anti", "pre",
+  "post", "co", "sub", "super", "semi", "quasi", "pseudo", "ex", "high", "low",
+  "well", "long", "short", "full", "half", "near", "far", "all", "cyber", "space",
+  "air", "sea", "land", "real", "end", "first", "second", "third", "two", "three",
+  "four", "five", "single", "dual", "joint", "time", "decision", "mission",
+]);
+
+// Small-caps fonts that map their small capitals onto lower-case codes and
+// their full capitals onto upper-case ones arrive as "MotivatinG eMployee
+// voice throuGh". A speech engine stumbles over that, so a line made mostly of
+// such words is folded to ordinary case.
+function repairSmallCaps(text) {
+  const words = text.split(/\s+/).filter(w => /\p{L}{2,}/u.test(w));
+  const odd = words.filter(w => /\p{Ll}\p{Lu}/u.test(w) && !/^(Mc|Mac|O')/.test(w));
+  if (odd.length < 2 || odd.length < words.length * 0.3) return text;
+  const lower = text.toLowerCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+// A table row read aloud is a string of numbers with nothing to hang them on.
+// A line counts as one when most of its tokens are numbers or bare symbols.
+const NUMERIC_TOKEN = /^[([]?[-–−+]?(?:\d[\d.,]*|\.\d+)%?\**[)\]]?[,;]?$|^[—–-]$/;
+function looksTabular(text) {
+  const toks = text.split(/\s+/).filter(Boolean);
+  if (toks.length < 4) return false;
+  return toks.filter(t => NUMERIC_TOKEN.test(t)).length >= toks.length * 0.6;
+}
+
+// Two (or more) columns side by side share baselines, so grouping a page into
+// lines by height alone reads straight across the gutter: the first line of
+// the left column, then the first line of the right, and so on. Find the
+// gutter as an x range no body text crosses, with real text on both sides.
+function findGutter(items, w, body) {
+  // Only body-size text: a pull quote or a drop cap set across the gutter is
+  // an ornament on the column layout, not evidence against it.
+  const text = items.filter(it => Math.abs(it.size - body) <= body * 0.15 && it.str.trim().length);
+  let total = 0;
+  for (const it of text) total += it.str.trim().length;
+  if (total < 200) return null;
+  const lo = Math.floor(w * 0.25), hi = Math.ceil(w * 0.75);
+  const cover = new Float64Array(hi - lo + 1);
+  for (const it of text) {
+    const n = it.str.trim().length;
+    const a = Math.max(lo, Math.floor(it.x)), b = Math.min(hi, Math.ceil(it.x + (it.width || 0)));
+    for (let x = a; x <= b; x++) cover[x - lo] += n;
+  }
+  const quiet = total * 0.03;
+  let best = null, start = -1;
+  for (let i = 0; i <= cover.length; i++) {
+    if (i < cover.length && cover[i] <= quiet) { if (start < 0) start = i; continue; }
+    if (start >= 0) {
+      const run = { from: lo + start, to: lo + i - 1 };
+      if (!best || run.to - run.from > best.to - best.from) best = run;
+      start = -1;
+    }
+  }
+  if (!best || best.to - best.from < Math.max(6, body * 0.6)) return null;
+  const mid = (best.from + best.to) / 2;
+  let left = 0, right = 0, leftLines = new Set(), rightLines = new Set();
+  for (const it of text) {
+    const n = it.str.trim().length;
+    if (it.x + (it.width || 0) <= mid) { left += n; leftLines.add(Math.round(it.y)); }
+    else if (it.x >= mid) { right += n; rightLines.add(Math.round(it.y)); }
+  }
+  if (left < total * 0.2 || right < total * 0.2) return null;
+  if (leftLines.size < 5 || rightLines.size < 5) return null;
+  return { from: best.from, to: best.to, mid };
+}
+
+// A gutter that runs only part of the way down the page: consecutive lines
+// that all leave the same vertical strip empty, with prose on both sides of
+// it (a sidebar box set beside the body). Both sides must read as prose, so a
+// glossary's terms and definitions are never pulled apart.
+function findLocalGutter(rows, w, body) {
+  const covers = (r, x) => r.items.some(it => it.x < x && it.x + (it.width || 0) > x);
+  const side = (r, x, left) => r.items.filter(it => left ? it.x + (it.width || 0) <= x : it.x >= x);
+  let best = null;
+  for (let x = Math.round(w * 0.3); x <= w * 0.75; x += 2) {
+    let i = 0;
+    while (i < rows.length) {
+      if (covers(rows[i], x)) { i++; continue; }
+      let j = i;
+      while (j < rows.length && !covers(rows[j], x)) j++;
+      const run = rows.slice(i, j);
+      const L = run.map(r => side(r, x, true)).filter(a => a.length);
+      const R = run.map(r => side(r, x, false)).filter(a => a.length);
+      const chars = parts => parts.reduce((n, a) => n + a.map(it => it.str).join("").length, 0) / (parts.length || 1);
+      if (L.length >= 4 && R.length >= 4 && chars(L) >= 20 && chars(R) >= 20 &&
+          (!best || run.length > best.run.length)) best = { run, x };
+      i = j;
+    }
+  }
+  if (!best) return null;
+  // The empty strip shared by every line of the band.
+  let from = 0, to = w;
+  for (const r of best.run) {
+    const l = side(r, best.x, true), rt = side(r, best.x, false);
+    if (l.length) from = Math.max(from, ...l.map(it => it.x + (it.width || 0)));
+    if (rt.length) to = Math.min(to, ...rt.map(it => it.x));
+  }
+  if (to - from < body) return null;
+  return {
+    from, to, mid: (from + to) / 2,
+    top: best.run[0].y, bottom: best.run[best.run.length - 1].y,
+  };
+}
+
+// Put a page's rows in reading order. Single-column pages come back exactly
+// as groupLines sorts them. On a page with a gutter, rows that cross it (a
+// title, a full-width figure caption) split the page into bands; each band is
+// read left column first, then right. Every row is tagged with the segment it
+// belongs to and that segment's left and right text edges, which is what the
+// paragraph rules measure indentation and short lines against.
+function readingOrderRows(items, w, body) {
+  const tag = (rows, seg) => {
+    const left = Math.min(...rows.map(r => r.x));
+    const right = Math.max(...rows.map(r => r.right));
+    for (const r of rows) { r.seg = seg; r.left = left; r.colRight = right; }
+    return rows;
+  };
+  const all = groupLines(items, body);
+  const gutter = findGutter(items, w, body);
+  if (!gutter) {
+    // No gutter the length of the page, but perhaps one part of the way down:
+    // a boxed sidebar beside the body text. Read the band it occupies as two
+    // columns, and the full-width text above and below it as it stands.
+    const local = findLocalGutter(all, w, body);
+    if (!local) return tag(all, "0");
+    const above = all.filter(r => r.y > local.top);
+    const below = all.filter(r => r.y < local.bottom);
+    const inBand = all.filter(r => r.y <= local.top && r.y >= local.bottom);
+    const band = readingOrderRowsWith(inBand, local, body, tag);
+    for (const r of band) r.seg = "B" + r.seg;
+    return [...tag(above, "A"), ...band, ...tag(below, "C")];
+  }
+  // A pull quote: larger than the body and set across the gutter. It repeats
+  // a line from the article, so it is dropped rather than read twice, and
+  // certainly rather than read across both columns.
+  // Set in from both margins, and only a little larger than the body: a
+  // title across the gutter is far larger, and starts at the left margin.
+  const bodyItems = items.filter(it => Math.abs(it.size - body) <= body * 0.15);
+  const textLeft = Math.min(...bodyItems.map(it => it.x));
+  const textRight = Math.max(...bodyItems.map(it => it.x + (it.width || 0)));
+  const pull = it => it.size > body * 1.05 && it.size < body * 1.6 && it.x < gutter.mid && it.x + (it.width || 0) > gutter.mid &&
+    it.x > textLeft + body * 3 && it.x + (it.width || 0) < textRight - body * 3;
+  if (items.some(pull)) {
+    const out = readingOrderRowsWith(groupLines(items.filter(it => !pull(it)), body), gutter, body, tag);
+    out.pulled = true;
+    return out;
+  }
+  return readingOrderRowsWith(all, gutter, body, tag);
+}
+
+// The band-and-column ordering itself, once a gutter is known.
+function readingOrderRowsWith(all, gutter, body, tag) {
+  const spanning = all.filter(r => {
+    if (r.items.some(it => it.x < gutter.mid && it.x + (it.width || 0) > gutter.mid)) return true;
+    const L = r.items.filter(it => it.x + (it.width || 0) <= gutter.mid);
+    const R = r.items.filter(it => it.x >= gutter.mid);
+    if (!L.length || !R.length) return false;
+    const gap = Math.min(...R.map(it => it.x)) - Math.max(...L.map(it => it.x + (it.width || 0)));
+    return gap < (gutter.to - gutter.from) * 0.5;
+  });
+  const spanSet = new Set(spanning);
+  const bands = []; // bands[k] = { left: [], right: [] } above spanning[k]
+  for (let k = 0; k <= spanning.length; k++) bands.push({ left: [], right: [] });
+  for (const r of all) {
+    if (spanSet.has(r)) continue;
+    const k = spanning.filter(s => s.y > r.y).length;
+    for (const it of r.items) {
+      (it.x + (it.width || 0) / 2 < gutter.mid ? bands[k].left : bands[k].right).push(it);
+    }
+  }
+  const out = [];
+  bands.forEach((b, k) => {
+    if (b.left.length) out.push(...tag(groupLines(b.left, body), `${k}L`));
+    if (b.right.length) out.push(...tag(groupLines(b.right, body), `${k}R`));
+    if (k < spanning.length) out.push(...tag([spanning[k]], `${k}S`));
+  });
+  return out;
+}
+
+// Would the first word of `next` have fitted at the end of `row`? In justified
+// or ragged text alike, a typesetter only breaks a line early on purpose, so
+// a line that ends with room to spare closes its paragraph (or is a heading,
+// a list label, the last line of a quotation...).
+function endsEarly(row, next, body) {
+  if (!next || !row.colRight) return false;
+  // A line ending in a broken word always runs on, however short it looks.
+  if (/\p{L}-$/u.test(row.items[row.items.length - 1].str.trim())) return false;
+  const first = next.items[0];
+  const word = (first.str.trim().split(/\s+/)[0] || "");
+  const perChar = first.str.length ? (first.width || 0) / first.str.length : body * 0.5;
+  const need = (word.length + 1) * (perChar || body * 0.5);
+  // Where the column narrows round a box or a pull quote, the line below is
+  // short too: measure against the narrowed width, not the column's full one.
+  const near = next.seg === row.seg && row.y - next.y < body * 2;
+  const edge = near && next.right < row.colRight - body * 2
+    ? Math.max(row.right, next.right) : row.colRight;
+  return row.right + need + body * 0.5 < edge;
+}
+
+// Rejoin a word hyphenated across a line break, keeping the hyphen when the
+// document itself shows it is a compound ("decision-making") rather than a
+// typesetter's break ("sustain-ment").
+function joinHyphenated(left, right, vocab) {
+  const a = (left.match(/([\p{L}]+)-$/u) || [])[1] || "";
+  const b = (right.match(/^([\p{L}]+)/u) || [])[1] || "";
+  const la = a.toLowerCase(), lb = b.toLowerCase();
+  let keep = false;
+  if (vocab.compounds.has(`${la}-${lb}`)) keep = true;
+  else if (vocab.words.has(la + lb)) keep = false;
+  else if (KEEP_HYPHEN_PREFIX.has(la)) keep = true;
+  else if (/^\p{Lu}/u.test(b)) keep = true;  // "Anglo-" + "American"
+  else if (la.length >= 3 && lb.length >= 3 && vocab.words.has(la) && vocab.words.has(lb)) keep = true;
+  return keep ? left + right : left.slice(0, -1) + right;
+}
+
+function documentVocab(rows) {
+  const words = new Set(), compounds = new Set();
+  let carried = false;
+  for (const r of rows) {
+    let t = lineText(r.items).toLowerCase();
+    // The halves of a word broken at the line end are not words in their own
+    // right: counting them would make "sustain-" + "ment" look like two words.
+    if (carried) t = t.replace(/^\p{L}+/u, "");
+    carried = /\p{L}-$/u.test(t);
+    if (carried) t = t.replace(/\p{L}+-$/u, "");
+    for (const m of t.matchAll(/\p{L}+(?:-\p{L}+)+/gu)) compounds.add(m[0]);
+    for (const m of t.matchAll(/\p{L}+/gu)) words.add(m[0]);
+  }
+  return { words, compounds };
+}
+
 function pdfPagesToMarkdown(pages, opts = {}) {
   // Before anything else reads the text: every rule below that counts a digit,
   // recognises a folio or compares one line against another needs the
@@ -1042,7 +1348,7 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   );
   const prepared = pages.map(pg => ({
     ...pg,
-    rows: groupLines(usableItems(pg.items), body),
+    rows: groupLines(mergeDropCaps(usableItems(pg.items, body, pg), body), body),
   }));
 
   // --- running heads, running feet and folios -----------------------------
@@ -1057,7 +1363,7 @@ function pdfPagesToMarkdown(pages, opts = {}) {
   const bandCount = new Map();
   for (const pg of prepared) {
     for (const r of pg.candidates) {
-      const key = lineText(r.items).toLowerCase().replace(/\d+/g, "#").trim();
+      const key = furnitureKey(lineText(r.items));
       if (!key) continue;
       bandCount.set(key, (bandCount.get(key) || 0) + 1);
     }
@@ -1071,11 +1377,15 @@ function pdfPagesToMarkdown(pages, opts = {}) {
     pg.rows = pg.rows.filter(r => {
       if (!pg.candidates.has(r)) return true;
       const text = lineText(r.items);
-      const key = text.toLowerCase().replace(/\d+/g, "#").trim();
+      const key = furnitureKey(text);
       if (recurring.has(key)) return false;
-      // A bare folio needs no corroboration, but only inside the fixed band,
-      // where nothing else belongs.
-      if ((r.y >= top || r.y <= bottom) && /^[\divxlc]+$/i.test(text)) return false;
+      // Inside the fixed band, a near miss on a running head counts too: a
+      // folio moved to the other end, or one word changed ("Spring" on the
+      // first page where every other says "Summer").
+      if ((r.y >= top || r.y <= bottom) && [...recurring].some(k => nearKey(k, key))) return false;
+      // A bare folio (or a spread's pair of them) needs no corroboration, but
+      // only inside the fixed band, where nothing else belongs.
+      if ((r.y >= top || r.y <= bottom) && /^[\divxlc]+(\s+[\divxlc]+)?$/i.test(text)) return false;
       return true;
     });
   }
@@ -1102,52 +1412,203 @@ function pdfPagesToMarkdown(pages, opts = {}) {
     pg.rows = pg.rows.filter(r => !(r.size < body * 0.85 && r.y < lastBody));
   }
 
+  // --- tables ----------------------------------------------------------------
+  // Two or more consecutive lines that are mostly numbers are a table body.
+  let tableLines = 0;
+  for (const pg of prepared) {
+    if (pg.drop) continue;
+    const tab = pg.rows.map(r => looksTabular(lineText(r.items)));
+    pg.rows = pg.rows.filter((r, i) => {
+      const run = tab[i] && (tab[i - 1] || tab[i + 1]);
+      if (run) tableLines++;
+      return !run;
+    });
+  }
+  if (tableLines && opts.onNote) {
+    opts.onNote(
+      `${tableLines} line${tableLines === 1 ? "" : "s"} that looked like table rows ` +
+      "(mostly numbers) were left out, since read aloud they are a string of figures."
+    );
+  }
+
+  // --- reading order ---------------------------------------------------------
+  // Only now, with furniture and notes gone, are columns worth finding: a
+  // running head crossing the gutter would otherwise cut every page in two.
+  let pullQuotes = 0;
+  for (const pg of prepared) {
+    if (pg.drop) continue;
+    pg.rows = readingOrderRows(pg.rows.flatMap(r => r.items), pg.w, body);
+    if (pg.rows.pulled) pullQuotes++;
+    // Line pitch within a column: across a two-column page, rows sorted by
+    // height alone interleave the columns and their spacing means nothing.
+    const segs = new Map();
+    for (const r of pg.rows) {
+      if (!segs.has(r.seg)) segs.set(r.seg, []);
+      segs.get(r.seg).push(r);
+    }
+    const diffs = [];
+    for (const rs of segs.values()) {
+      const bodyRows = rs.filter(r => Math.abs(r.size - body) < body * 0.15);
+      const from = bodyRows.length >= 3 ? bodyRows : rs;
+      for (let i = 1; i < from.length; i++) {
+        const d = from[i - 1].y - from[i].y;
+        if (d > 0) diffs.push(d);
+      }
+    }
+    pg.pitch = median(diffs) || body * 1.2;
+  }
+
+  const vocab = documentVocab(prepared.filter(p => !p.drop).flatMap(p => p.rows));
+
+  if (pullQuotes && opts.onNote) {
+    opts.onNote(
+      `Pull quotes on ${pullQuotes} page${pullQuotes === 1 ? "" : "s"} were left out, ` +
+      "since each repeats a line the article already says."
+    );
+  }
+
   // --- headings ------------------------------------------------------------
-  // Size is the only signal available: pdfjs reports synthetic font names
-  // (g_d0_f1) with no weight, so boldness cannot be read off fontName.
-  const headingSizes = [...new Set(
-    prepared.filter(p => !p.drop).flatMap(p => p.rows)
-      .map(r => Math.round(r.size * 2) / 2)
-      .filter(sz => sz > body * 1.15)
-  )].sort((a, b) => b - a);
+  // Size first. A size only counts as a heading size if it is rare: on a
+  // scanned-and-OCRed page the "size" of body lines wanders, and a common size
+  // above the body is body text, not a heading.
+  const sizeChars = new Map();
+  let allChars = 0;
+  for (const pg of prepared) {
+    if (pg.drop) continue;
+    for (const r of pg.rows) {
+      const k = Math.round(r.size * 2) / 2, n = lineText(r.items).length;
+      sizeChars.set(k, (sizeChars.get(k) || 0) + n);
+      allChars += n;
+    }
+  }
+  const headingSizes = [...sizeChars.keys()]
+    .filter(sz => sz > body * 1.15 && (sizeChars.get(sz) <= allChars * 0.1 || sz >= body * 1.5))
+    .sort((a, b) => b - a);
   const levelOf = sz => {
     const i = headingSizes.indexOf(Math.round(sz * 2) / 2);
     return i < 0 ? 0 : Math.min(i + 1, 4);
   };
 
+  // Then weight. Most reports and doctrine set headings in bold at body size,
+  // which size alone never sees: such a document came through as a single
+  // chapter. A bold line counts when it stands alone: short, every glyph
+  // bold, and set apart from the lines either side of it.
+  const boldLevel = Math.min(headingSizes.length + 1, 4);
+  const isBoldHeading = (rows, i, pitch) => {
+    const r = rows[i];
+    if (!r.bold || r.size < body * 0.95 || levelOf(r.size)) return false;
+    const text = lineText(r.items);
+    if (!/\p{L}/u.test(text) || text.split(/\s+/).length > 14) return false;
+    if (/[,;]$/.test(text) || LIST_MARK.test(text)) return false;
+    const prev = rows[i - 1], next = rows[i + 1];
+    const apartAbove = !prev || prev.seg !== r.seg || prev.y - r.y > pitch * 1.2 || endsEarly(prev, r, body);
+    const apartBelow = !next || next.seg !== r.seg || r.y - next.y > pitch * 1.2 ||
+      (endsEarly(r, next, body) && !next.bold);
+    return apartAbove && apartBelow;
+  };
+  let chapterBold = false;
+  for (const pg of prepared) {
+    if (pg.drop) continue;
+    pg.rows.forEach((r, i) => {
+      r.boldHeading = isBoldHeading(pg.rows, i, pg.pitch);
+      if (r.boldHeading && CHAPTER_HEAD.test(lineText(r.items))) chapterBold = true;
+    });
+  }
+  const boldLevelOf = text =>
+    Math.min(chapterBold && !CHAPTER_HEAD.test(text) ? boldLevel + 1 : boldLevel, 4);
+
   // --- assemble ------------------------------------------------------------
   const blocks = [];
-  let para = "";
-  const flush = () => { if (para.trim()) blocks.push(para.trim()); para = ""; };
+  let para = "", paraIsList = false, paraBullet = false;
+  let heading = null; // { level, text, lines, y, page }
+  const flush = () => {
+    if (para.trim()) blocks.push((paraBullet ? "- " : "") + para.trim());
+    para = ""; paraIsList = false; paraBullet = false;
+  };
+  const flushHeading = () => {
+    if (!heading) return;
+    // A "heading" running to several lines or a paragraph's worth of words is
+    // body text set in a bigger size, not a heading.
+    if (heading.lines > 3 || heading.text.split(/\s+/).length > 24) blocks.push(heading.text);
+    else blocks.push("#".repeat(heading.level) + " " + heading.text);
+    heading = null;
+  };
 
   for (const pg of prepared) {
     if (pg.drop) continue;
     const rows = pg.rows;
-    const pitch = pagePitch(rows, body);
-    const leftEdge = Math.min(...rows.map(r => r.x).filter(Number.isFinite));
+    const pitch = pg.pitch;
+    const ind = Math.max(body * 0.6, 5);
 
     rows.forEach((r, i) => {
-      const text = applyLigatures(lineText(stripNoteMarks(r, body)), ligatures);
+      let text = applyLigatures(lineText(stripNoteMarks(r, body)), ligatures);
+      text = repairSmallCaps(text);
       if (!text) return;
+      const prev = i > 0 ? rows[i - 1] : null;
 
-      const level = levelOf(r.size);
-      if (level) { flush(); blocks.push("#".repeat(level) + " " + text); return; }
+      const level = levelOf(r.size) || (r.boldHeading ? boldLevelOf(text) : 0);
+      if (level) {
+        flush();
+        // Consecutive lines of one heading become one heading, not several.
+        if (heading && heading.level === level && heading.page === pg.page &&
+            prev && heading.y - r.y <= Math.max(pitch, r.size) * 1.8) {
+          heading.text += " " + text; heading.lines++; heading.y = r.y;
+        } else {
+          flushHeading();
+          heading = { level, text, lines: 1, y: r.y, page: pg.page };
+        }
+        return;
+      }
+      flushHeading();
 
-      if (i > 0) {
-        const gap = rows[i - 1].y - r.y;
-        const indented = r.x > leftEdge + Math.max(6, pg.w * 0.015);
-        if (gap > pitch * 1.35 || indented) flush();
+      const marked = LIST_MARK.test(text);
+      if (marked) flush();
+      else if (prev && para) {
+        const sameSeg = prev.seg === r.seg;
+        const next = rows[i + 1];
+        const backOut = next && next.seg === r.seg && next.x < r.x - ind / 2;
+        if (sameSeg) {
+          const gap = prev.y - r.y;
+          // First-line indent: further in than the line above, with the line
+          // below back out again. A hanging list item never flushes here: its
+          // continuation lines sit right of the bullet and stay there.
+          const firstIndent = !paraIsList && r.x > prev.x + ind && (backOut || !next || next.seg !== r.seg);
+          // Leaving an indented block: back out to the left with the last
+          // line finished.
+          const outdent = r.x < prev.x - ind && paraIsList;
+          const capWrap = [...prev.items, ...r.items].some(it => it.besideCap);
+          if (gap > pitch * 1.35 || gap < 0 || outdent ||
+              (!capWrap && (firstIndent || endsEarly(prev, r, body)))) flush();
+        } else {
+          // The top of the next column: a new paragraph only if it is
+          // indented there or the last line of the previous column stopped
+          // short. Prose runs on from one column to the next.
+          const indented = r.x > r.left + ind && backOut;
+          const stoppedShort = endsEarly(prev, r, body) && /[.!?:]["'’”)]?$/.test(para.trim());
+          if (indented || stoppedShort) flush();
+        }
+      }
+
+      if (marked && BULLET_ONLY.test(text)) {
+        paraIsList = true; paraBullet = true;
+        text = text.replace(BULLET_ONLY, "");
+        if (!text) return;
+      } else if (marked) {
+        paraIsList = true;
       }
 
       if (!para) { para = text; return; }
-      if (/[‐-]$/.test(para) && /^[a-z]/.test(text)) para = para.slice(0, -1) + text;
-      else para += " " + text;
+      if (/[‐-]$/.test(para) && /^\p{L}/u.test(text) && /\p{L}[‐-]$/u.test(para)) {
+        para = joinHyphenated(para.replace(/‐$/, "-"), text, vocab);
+      } else para += " " + text;
     });
 
     // Across a page break, only start a new paragraph if the previous page
     // finished a sentence. Prose routinely runs on over the turn.
+    flushHeading();
     if (/[.!?]["'’”)]?$/.test(para.trim())) flush();
   }
+  flushHeading();
   flush();
 
   return blocks.join("\n\n");
@@ -1173,6 +1634,15 @@ async function pdfExtractPages(bytes, onProgress) {
     const page = await doc.getPage(n);
     const vp = page.getViewport({ scale: 1 });
     const tc = await page.getTextContent();
+    // Text items name their font only by an internal id. The real name, which
+    // says whether it is bold, is known once the page's operators are parsed.
+    const fontNames = {};
+    try {
+      await page.getOperatorList();
+      for (const id of new Set(tc.items.map(i => i.fontName))) {
+        if (id && page.commonObjs.has(id)) fontNames[id] = page.commonObjs.get(id)?.name || "";
+      }
+    } catch (e) { /* weight is a bonus: headings fall back to size alone */ }
     pages.push({
       page: n, w: vp.width, h: vp.height,
       items: tc.items.filter(i => i.str).map(i => {
@@ -1182,6 +1652,7 @@ async function pdfExtractPages(bytes, onProgress) {
         return {
           str: i.str, x: i.transform[4], y: i.transform[5],
           size: g.size, rot: g.rot, width: i.width || 0,
+          bold: BOLD_FONT.test(fontNames[i.fontName] || ""),
         };
       }),
     });

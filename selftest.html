@@ -424,6 +424,106 @@ step({
   },
 });
 
+step({
+  id: "pdf-layout", title: "PDF page layouts are read in order, with whole paragraphs",
+  why: "Automated: synthetic pages laid out like real journals and doctrine (two columns, a pull quote, a drop cap, a boxed sidebar, bullet lists, bold headings), so the right reading is known exactly.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, mdToSpeech } = appWin.ZAB;
+    // Body text at 10pt, about 5pt a character, 12pt line pitch.
+    const it = (str, x, y, size = 10, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+    const fill = (words, n) => Array.from({ length: n }, (_, i) => words[i % words.length]).join(" ");
+    const col = (lines, x, y0) => lines.map((s, i) => it(s, x, y0 - i * 12));
+    // Every line is exactly 46 characters (230pt) so the column edge is clean.
+    const line = s => (s + " " + fill(["alpha", "beta", "gamma", "delta"], 20)).slice(0, 46).trimEnd().padEnd(46, "x");
+
+    // 1. Two columns sharing baselines: read the left one, then the right,
+    //    and run a sentence on from the foot of one column to the head of
+    //    the next. A pull quote set across the gutter is left out.
+    const L = ["Left one", "Left two", "Left three", "Left four", "Left five", "Left six"].map(line);
+    const R = ["Right one", "Right two", "Right three", "Right four", "Right five", "Right six"].map(line);
+    L[5] = "Left six ends mid sentence and goes on to the".padEnd(46, " ").slice(0, 46);
+    R[0] = "next column where it ends." ;
+    const twoCol = { page: 1, w: 612, h: 792, items: [
+      ...col(L, 60, 700), ...col(R, 320, 700),
+      it("Pulled words repeated here", 230, 640, 12, { bold: true }),
+    ] };
+    const notes = [];
+    const md1 = pdfPagesToMarkdown([twoCol], { bodySize: 10, onNote: n => notes.push(n) });
+    assertTrue(md1.indexOf("Left five") < md1.indexOf("Right two"), "the whole left column should come before the right one");
+    assertTrue(md1.indexOf("Right two") < md1.indexOf("Right six"), "each column should read top to bottom");
+    assertMatch(md1, /goes on to the next column where it ends\./, "a sentence should run on from one column to the next");
+    assertTrue(!md1.includes("Pulled words"), "a pull quote across the gutter should be left out");
+    assertTrue(notes.some(n => /pull quote/i.test(n)), "leaving out a pull quote should be reported");
+
+    // 2. A drop cap: the first letter set three lines tall belongs to the
+    //    word beside it, and the short lines wrapped round it are one paragraph.
+    const capPage = { page: 1, w: 612, h: 792, items: [
+      it("T", 60, 676, 34),
+      it("he opening line sits beside a large capital", 90, 700),
+      it("letter and the next line does as well, all of", 90, 688),
+      it("it one paragraph that then runs on at full measure", 60, 676),
+      it("across the column to its natural end here.", 60, 664),
+    ] };
+    const md2 = pdfPagesToMarkdown([capPage], { bodySize: 10 });
+    assertMatch(md2, /^The opening line/m, "the drop cap should rejoin its word");
+    assertEqual(md2.trim().split(/\n\s*\n/).length, 1, "lines wrapped round a drop cap should stay one paragraph");
+
+    // 3. A bold line at body size, set apart, is a heading; a bullet list
+    //    with hanging indents gives one item per bullet, not one per line.
+    const listPage = { page: 1, w: 612, h: 792, items: [
+      it("Space Domain Awareness", 60, 700, 10, { bold: true }),
+      it("Awareness depends on three things, each of which needs the others", 60, 676),
+      it("to be of any use at all to the operator:", 60, 664),
+      it("•", 72, 652), it("sensors that can detect objects in every orbit regime and", 84, 652),
+      it("report them quickly;", 84, 640),
+      it("•", 72, 628), it("analysts who can turn those detections into a picture of", 84, 628),
+      it("what is happening; and", 84, 616),
+      it("•", 72, 604), it("networks that carry the picture to the people who act on it.", 84, 604),
+    ] };
+    const md3 = pdfPagesToMarkdown([listPage], { bodySize: 10 });
+    assertMatch(md3, /^#+ Space Domain Awareness$/m, "a bold body-size line set apart should be a heading");
+    assertEqual((md3.match(/^- /gm) || []).length, 3, "three bullets should give three list items");
+    assertMatch(md3, /^- sensors that can detect objects in every orbit regime and report them quickly;$/m,
+      "a bullet's continuation line should join its item");
+    assertMatch(md3, /needs the others to be of any use/, "a paragraph should not break at every line");
+    assertTrue(!/regime and\./.test(mdToSpeech(md3)), "no full stop should be spoken in the middle of an item");
+
+    // 4. Line-end hyphens: kept where the document shows a compound, removed
+    //    where the typesetter split a word. Hidden 1pt text is dropped.
+    const hyphPage = { page: 1, w: 612, h: 792, items: [
+      it("Joint decision-making is hard. The staff supports decision-", 60, 700),
+      it("making and the sustain-", 60, 688),
+      it("ment of the force over time, every single day.", 60, 676),
+      it("research-article 123456 hidden metadata", 60, 760, 1),
+    ] };
+    const md4 = pdfPagesToMarkdown([hyphPage], { bodySize: 10 });
+    assertMatch(md4, /supports decision-making and/, "a compound broken at its hyphen should keep the hyphen");
+    assertMatch(md4, /the sustainment of/, "a word split by the typesetter should be joined");
+    assertTrue(!md4.includes("hidden metadata"), "text set at 1pt should be dropped");
+
+    // 5. A boxed sidebar beside full-width text: the body reads straight
+    //    through, and the box is read on its own, not line by line between it.
+    const B = ["Body one of the narrowed text", "body two of the narrowed text", "body three of the narrowed tex", "body four ends the narrowing."];
+    const S = ["Box one of the sidebar text here", "box two of the sidebar text here", "box three of the sidebar text he", "box four ends the sidebar here."];
+    const boxPage = { page: 1, w: 612, h: 792, items: [
+      it("Full-width text opens the page and runs right across the whole of the", 60, 700),
+      it("measure before the box begins below it on the right hand side here", 60, 688),
+      ...B.map((s, i) => it(s, 60, 676 - i * 12)),
+      ...S.map((s, i) => it(s, 360, 674 - i * 12)),
+      it("Full-width text closes the page and runs right across the whole of it.", 60, 628),
+    ] };
+    const md5 = pdfPagesToMarkdown([boxPage], { bodySize: 10 });
+    assertTrue(md5.indexOf("body four") < md5.indexOf("Box one"), "the body text beside a box should be read before the box");
+    assertTrue(md5.indexOf("Box one") < md5.indexOf("box four") && md5.indexOf("box four") < md5.indexOf("Full-width text closes"),
+      "the box should be read as a whole");
+    assertMatch(md5, /right hand side here Body one/, "the text should run on into the narrowed lines");
+
+    return "Two columns read in order with a pull quote left out; a drop cap rejoined; a bold heading and a bullet list kept whole; compounds and split words told apart; hidden text dropped; a sidebar read on its own.";
+  },
+});
+
 group("Encoding & containers — instant, synthetic audio");
 
 step({

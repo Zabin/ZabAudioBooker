@@ -261,6 +261,31 @@ step({
 });
 
 step({
+  id: "md-edges", title: "Markdown that is easy to misread",
+  why: "Automated: each line is a construct that was once read out wrongly, with the exact text it should produce.",
+  kind: "auto",
+  run: async () => {
+    const cases = [
+      ["## C#\n\nText.", "C#.\n\nText.", "a # that belongs to the heading's own text"],
+      ["Title\n===\n\nBody", "Title.\n\nBody.", "an underlined heading"],
+      ["See [Foo](https://example.com/Foo_(bar)).", "See Foo.", "brackets inside a link's address"],
+      ["See [the docs][1].\n\n[1]: https://example.com \"Docs\"", "See the docs.", "a reference link's definition"],
+      ["**bold *it* more** end", "bold it more end.", "nested emphasis"],
+      ["2 * 3 * 4 is 24.", "2 * 3 * 4 is 24.", "asterisks that are not emphasis"],
+      ["1. First\n   - sub\n2. Second", "1. First.\n\nsub.\n\n2. Second.", "numbering that carries on after a nested list"],
+      ["It ended in\n1984. The year was cold.", "It ended in 1984. The year was cold.", "a line that happens to start with a number"],
+      ["1. Run:\n\n    ```bash\n    npm install\n    ```\n\n2. Done", "1. Run:.\n\n2. Done.", "a code block inside a list item"],
+      ["```inline``` code first\n\nNext.", "inline code first.\n\nNext.", "a line starting with inline code"],
+      ["Totals:\n| a | b |\n|---|---|\n| 1 | x \\| y |", "Totals:.\n\na: 1, b: x | y.", "a table right after a paragraph"],
+      ["- [ ] todo\n- [x] done", "todo. done.", "a task list"],
+      ["a &#99999999; b", "a b.", "an entity that names no character"],
+    ];
+    for (const [md, want, what] of cases) assertEqual(appWin.ZAB.mdToSpeech(md, { numberLists: true }), want, what);
+    return `${cases.length} constructs all read as expected.`;
+  },
+});
+
+step({
   id: "chapters", title: "Chapter splitting and short-section merging",
   why: "Automated: section count and titles are deterministic given the heading level.",
   kind: "auto",
@@ -333,6 +358,31 @@ step({
     assertMatch(markdown, /Content from the EPUB chapter\./, "chapter body should be present");
     assertTrue(!markdown.includes("advertisement"), "a linear=\"no\" spine item should be skipped");
     return "Spine order, non-linear skip, and toc-sourced chapter title all correct.";
+  },
+});
+
+step({
+  id: "epub-blocks", title: "No text is lost from an EPUB chapter's markup",
+  why: "Automated: small chapters in the forms real books use, each of which once lost some or all of its words.",
+  kind: "auto",
+  run: async () => {
+    const enc = new TextEncoder();
+    const speak = (body, head = "<title>t</title>") => appWin.ZAB.mdToSpeech(appWin.ZAB.epubFilesToMarkdown({
+      "META-INF/container.xml": enc.encode(`<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>`),
+      "c.opf": enc.encode(`<opf:package xmlns:opf="http://www.idpf.org/2007/opf"><opf:manifest><opf:item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></opf:manifest><opf:spine><opf:itemref idref="a"/></opf:spine></opf:package>`),
+      "a.xhtml": enc.encode(`<html xmlns="http://www.w3.org/1999/xhtml"><head>${head}</head><body>${body}</body></html>`),
+    }).markdown, { numberLists: true });
+    const cases = [
+      ["<ul><li><p>Alpha</p></li><li><p>Beta</p></li></ul>", "Alpha. Beta.", "paragraphs inside list items"],
+      ["<ol><li>One<ul><li>Sub</li></ul></li><li>Two</li></ol>", "1. One.\n\nSub.\n\n2. Two.", "a list inside a list"],
+      ["<table><tr><th><p>Name</p></th><th>Uses</th></tr><tr><td><p>Oil</p></td><td><ul><li>Lamp</li></ul></td></tr></table>", "Name: Oil, Uses: Lamp.", "paragraphs and lists inside table cells"],
+      ["<div>Loose<p>Paragraph</p>tail</div>", "Loose.\n\nParagraph.\n\ntail.", "loose text beside a paragraph"],
+      ["<h1>Chapter 1<br/>The Start</h1><p>Body</p>", "Chapter 1 The Start.\n\nBody.", "a line break in a heading"],
+      ["<p>a <b></b>word, <i>Emma </i>said</p>", "a word, Emma said.", "empty and loosely spaced emphasis"],
+    ];
+    for (const [html, want, what] of cases) assertEqual(speak(html), want, what);
+    assertEqual(speak("<p>All of it</p>", "<title/>"), "All of it.", "a self-closed <title/> should not swallow the chapter");
+    return `${cases.length + 1} forms of markup converted with every word kept.`;
   },
 });
 
@@ -436,6 +486,9 @@ step({
     const blob = appWin.ZAB.encodeWav(audio, 24000);
     assertEqual(blob.type, "audio/wav", "mime type");
     assertEqual(blob.size, 44 + n * 2, "44-byte header + 16-bit mono PCM");
+    const joined = new Uint8Array(await appWin.ZAB.encodeWav([audio.subarray(0, 1000), audio.subarray(1000)], 24000).arrayBuffer());
+    const whole = new Uint8Array(await blob.arrayBuffer());
+    assertTrue(joined.length === whole.length && joined.every((b, i) => b === whole[i]), "audio handed over in pieces should give the same file");
     return `Produced a ${blob.size}-byte WAV blob with the expected header + PCM size.`;
   },
 });
@@ -497,6 +550,8 @@ step({
     for (let i = bytes.length - 22; i >= 0; i--) { if (dv.getUint32(i, true) === eocdSig) { found = i; break; } }
     assertTrue(found >= 0, "should contain an end-of-central-directory record");
     assertEqual(dv.getUint16(found + 10, true), 2, "should record 2 entries");
+    assertEqual(appWin.ZAB.uniqueZipNames([{ name: "a.mp3" }, { name: "a.mp3" }, { name: "a-1.mp3" }]).join(), "a.mp3,a-1.mp3,a-1-1.mp3",
+      "clashing names should all end up different");
     return `${bytes.length}-byte zip with a valid end-of-central-directory record listing 2 entries.`;
   },
 });
@@ -801,7 +856,7 @@ const NOT_AUTOMATED = [
     why: "This page can't unplug your Wi-Fi for you. See TESTING.md, section 6." },
   { title: "Whether the browser's install prompt appears",
     why: "Install prompts are heuristic and vendor-specific; triggering one programmatically isn't reliable. See TESTING.md, section 10." },
-  { title: "WebGPU actually engaging inside the Worker vs. silently falling back to WASM",
+  { title: "WebGPU actually running the model, rather than falling back to WASM",
     why: "Detectable in principle, but telling \"used WebGPU\" from \"fell back and still worked\" reliably needs a real GPU across several browsers, not just this machine." },
   { title: "A real, long (30+ minute) book completing without the tab dying",
     why: "Needs a real long document and real time elapsed — this test uses short synthetic samples on purpose, to stay fast." },

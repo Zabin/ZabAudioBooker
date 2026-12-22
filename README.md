@@ -27,7 +27,8 @@ when it genuinely needs a human ear or a real player.
   brief pause is a fair trade for it (see Performance below).
 - WebGPU when the browser exposes it, WASM on the CPU otherwise.
 - Understands Markdown structure rather than reading the punctuation aloud.
-- Multilingual voices: English (US/GB), Spanish, French, Italian, Portuguese (BR), Hindi, Japanese, Mandarin.
+- 28 English voices, American and British. (The Kokoro model has voices for other
+  languages too, but the `kokoro-js` package this runs on only speaks English.)
 - Adjustable speech speed and a large library of bundled voices — preview any
   voice with a short sample before committing to a full run.
 - Your voice, format, speed and other Section 2 settings are remembered
@@ -51,7 +52,9 @@ The first run downloads two things and saves both in your browser: the model
 weights from Hugging Face (roughly 90 MB at `q8`, up to about 330 MB at `fp32`),
 and the speech engine from jsDelivr (about 24 MB: the kokoro-js module, the ONNX
 runtime's 21 MB WebAssembly binary, and the MP3 encoder). After that nothing is
-downloaded again and generating needs no internet.
+downloaded again and generating needs no internet. The one exception is a voice
+you haven't used before: each is a 0.5 MB file of its own, fetched and saved the
+first time you pick it.
 
 The engine matters as much as the model. An earlier version saved only the
 model, so a run with the model already on disk still tried to fetch kokoro-js

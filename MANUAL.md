@@ -112,9 +112,11 @@ If instead you see a warning that the browser couldn't save something, it will
 download again every run — this usually means a private/incognito window, or a
 browser setting that blocks sites from storing data.
 
-One exception: reading a **PDF** or **EPUB** loads its reader from the internet
+Two exceptions. Reading a **PDF** or **EPUB** loads its reader from the internet
 each time it is first used, and that is not saved. So importing those needs
-internet; generating from text already in the box does not.
+internet; generating from text already in the box does not. And each **voice** is
+a small file (0.5 MB) of its own, saved the first time you use it — if you plan to
+be offline, click **▶ Preview** once on any voice you might want.
 
 Once the download finishes, synthesis begins. The status line shows how much
 audio has been produced, how long it has taken, and an "RTF" figure — that is

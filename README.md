@@ -267,28 +267,35 @@ sentence break. The pieces are joined again before saving, so this never changes
 which files you get. Set it to 0 to turn the cap off. Defaults to 10 minutes,
 and — like the other settings — it's remembered between visits.
 
-**Max MP3 length** keeps a long book from becoming one enormous file: an hour is
-about 58 MB, so ten hours would be 576 MB. A complete book longer than this is
-saved as volumes instead ("Volume 1 of 5"), always cut between chapters. A
-single chapter longer than the limit is saved in parts, cut at a paragraph. When
-no two chapters fit in a volume together you get just the chapter files, since
-volumes would only repeat them. Defaults to 2 hours; 0 means no limit. It doesn't
-apply to WAV or M4B.
+**Max file length** keeps a long book from becoming one enormous file: ten hours
+would be 576 MB as MP3, and three times that as WAV or M4B. It works the same for
+all three formats:
 
-**M4B** produces a single file with real, seekable chapter markers built in —
+- A book longer than this is saved as volumes ("Volume 1 of 5") instead of one
+  complete file: as few as will do, and as even in length as the chapters allow.
+- Volumes are cut between chapters. Only a chapter that is over the limit by
+  itself is cut inside, at a paragraph where possible, and both its own file and
+  the volumes then come in parts.
+- If no two chapters fit in a volume together you get just the chapter files,
+  since the volumes would be the same files again.
+
+Defaults to 2 hours; 0 means no limit.
+
+**M4B** produces a single file (or volumes, for a long book) with real, seekable chapter markers built in —
 the format most audiobook and podcast apps expect — instead of a folder of
 separate tracks. The trade-off: there's no AAC encoder here, so an M4B is
 uncompressed 16-bit PCM under the hood, the same size as WAV. Pick it when
 having one file with chapters matters more than file size; pick MP3 when size
 matters more. Because the whole point of M4B is chapters embedded in one
-file, it never produces separate per-chapter files the way MP3/WAV do — only
-the combined file.
+file, it never produces separate per-chapter files the way MP3/WAV do. A volume
+has the markers of the chapters in it.
 
 Once generation finishes, **Download every file** fires off a browser
 download for each track in turn. **Download chapters as .zip** bundles the
 chapter files into one `.zip`, without the complete book or its volumes, which
-are the same audio over again; for a book that is only one file, the button says
-**Download as .zip** and that file is what goes in.
+are the same audio over again; for a book without chapter files (an M4B, or one
+that isn't split) the button says **Download as .zip**, and the complete book or
+its volumes are what goes in.
 The zip is written client-side with no library: the audio is already MP3,
 WAV or M4B, so there is nothing to gain from recompressing it, and a plain
 uncompressed (STORE) archive needs only a small amount of bookkeeping.

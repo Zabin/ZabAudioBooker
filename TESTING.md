@@ -142,8 +142,10 @@ rules are opinions — tell me where mine are wrong.
       length** set low (e.g. 2), the progress line counts through the pieces
       (`Chapter One (1/3)`, etc.) but the chapter is still saved as one file,
       without gaps or repeats at the joins. Setting it to `0` turns the cap off.
-- [ ] With **Max MP3 length** set lower than the book (e.g. 0.1), you get
-      volumes instead of one complete book, each starting on a chapter.
+- [ ] With **Max file length** set lower than the book (e.g. 0.1), you get
+      volumes of similar length instead of one complete book, each starting on
+      a chapter. The same goes for MP3, WAV and M4B, and each M4B volume lists
+      only its own chapters.
 
 ### 4. Formats
 

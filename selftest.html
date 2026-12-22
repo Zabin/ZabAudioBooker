@@ -562,6 +562,7 @@ step({
   kind: "auto",
   run: async () => {
     const { runGenerate, groupChapters, sectionsWithText, tokenizeMarkdown } = appWin.ZAB;
+    let blobs = [];
     const make = async (chapters, { format = "wav", max = 0 } = {}) => {
       const state = {
         ttsKey: "wasm|q8", cancelled: false,
@@ -569,11 +570,16 @@ step({
         tts: { async *stream(s) { await null; for (const _ of s.text.split(" ")) yield { audio: { audio: new Float32Array(24000).fill(0.1) } }; } },
       };
       const out = [];
+      blobs = [];
       await runGenerate({ jobId: 1, chapters, voice: "v", speed: 1, format, device: "wasm", dtype: "q8", docTitle: "book", maxFileSeconds: max },
         state, m => {
           if (m.evt === "error") throw new Error(m.message);
           if (m.evt === "chapterDone") out.push(`${m.label}${m.part ? "." + m.part : ""}=${m.seconds}`);
-          if (m.evt === "bookDone") { out.push(`${m.volume ? "vol" + m.volume : "book"}=${m.seconds}`); assertEqual(m.hasChapterFiles, out[0] !== "book=" + m.seconds, "whether the zip should leave the complete book out"); }
+          if (m.evt === "bookDone") {
+            assertEqual(m.hasChapterFiles, out.some(x => !/^(book|vol)/.test(x)), "whether the zip should leave the complete book out");
+            out.push(`${m.volume ? "vol" + m.volume : "book"}=${m.seconds}`);
+            blobs.push(m.blob);
+          }
         });
       return out.join(" ");
     };
@@ -584,8 +590,21 @@ step({
     assertEqual(await make([ch("A", 3), ch("B", 3), ch("C", 3)], { max: 7 }), "A=3 B=3 C=3 vol1=6 vol2=3", "a long book should be cut into volumes between chapters");
     assertEqual(await make([ch("A", 3), ch("B", 3)], { max: 6 }), "A=3 B=3 book=6", "a book of exactly the limit is not too long");
     assertEqual(await make([ch("A", 5), ch("B", 5)], { max: 7 }), "A=5 B=5", "volumes of one chapter each would only repeat the chapters");
-    assertEqual(await make([ch("A", 3, 3, 3)], { max: 7 }), "A.1=6 A.2=3", "a chapter too long for one file should be cut between its pieces");
-    assertEqual(await make([ch("A", 2, 2), ch("B", 3)], { format: "m4b" }), "book=7", "an M4B is always the one file");
+    assertEqual(await make([2, 2, 2, 2, 2].map(n => ch("A", n)), { max: 8 }), "A=2 A=2 A=2 A=2 A=2 vol1=6 vol2=4", "volumes should be even, not a full one and a scrap");
+    assertEqual(await make([ch("A", 2), ch("B", 2), ch("C", 3, 3, 3, 3), ch("D", 2), ch("E", 2)], { max: 7 }),
+      "A=2 B=2 C.1=6 C.2=6 D=2 E=2 vol1=4 vol2=6 vol3=6 vol4=4", "a chapter too long for one file should be cut evenly between its pieces, without a volume running on from it into the next chapter");
+
+    // The same rules whatever the format. One chapter is a book without chapters.
+    for (const format of ["mp3", "wav", "m4b"]) {
+      assertEqual(await make([ch("A", 2, 2, 2, 2)], { max: 7, format }), "vol1=4 vol2=4", `a long ${format} without chapters should be volumes`);
+      const files = format === "m4b" ? "" : "A=3 B=3 C=3 D=3 ";
+      assertEqual(await make(["A", "B", "C", "D"].map(t => ch(t, 3)), { max: 7, format }), files + "vol1=6 vol2=6", `a long ${format} should be cut into volumes between chapters`);
+    }
+    // Still holding the M4B volumes: each has its own chapters, not all of the book's.
+    const inVolume = await Promise.all(blobs.map(async b => new TextDecoder("latin1").decode((await b.arrayBuffer()).slice(-6))));
+    assertEqual(inVolume.join("|"), "\0\x01A\0\x01B|\0\x01C\0\x01D", "chapter markers in each M4B volume");
+    assertEqual(await make([ch("A", 2, 2), ch("B", 3)], { format: "m4b" }), "book=7", "an M4B has its chapters inside, so no chapter files");
+    assertEqual(await make([ch("A", 5), ch("B", 5)], { max: 7, format: "m4b" }), "vol1=5 vol2=5", "and so needs its volumes even at one chapter each");
 
     const words = Array.from({ length: 12 }, () => "Ten words are in this one short sentence right here.").join("\n\n");
     const chapters = groupChapters(sectionsWithText(tokenizeMarkdown(`## One\n\n${words}\n\n## Two\n\n${words}`), 2, { maxChunkWords: 50 }));

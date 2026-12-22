@@ -237,9 +237,9 @@
                title="A chapter longer than this is generated in several pieces, so no single one gets too large to synthesize smoothly. The pieces are joined again: you still get one file per chapter. 0 = no limit.">
       </div>
       <div>
-        <label for="maxFile">Max MP3 length (hours)</label>
+        <label for="maxFile">Max file length (hours)</label>
         <input type="number" id="maxFile" value="2" min="0" max="48" step="0.5"
-               title="A complete book longer than this is saved as several volumes, cut between chapters, instead of one very large MP3. An hour is about 58 MB. 0 = no limit.">
+               title="A book longer than this is saved as several volumes, cut between chapters, instead of one very large file. An hour is about 58 MB as MP3, 173 MB as WAV or M4B. 0 = no limit.">
       </div>
       <div>
         <label for="device">Device</label>
@@ -2069,10 +2069,9 @@ function currentSpeed() {
   return Math.min(+els.speed.max, Math.max(+els.speed.min, +els.speed.value || 1));
 }
 
-// How long one saved file may be; 0 = no limit. MP3 only: an M4B is one file by
-// design, and WAV is for editing rather than for listening on a phone.
+// How long one saved file may be; 0 = no limit.
 function maxFileSeconds() {
-  return els.format.value === "mp3" ? Math.max(0, +els.maxFile.value || 0) * 3600 : 0;
+  return Math.max(0, +els.maxFile.value || 0) * 3600;
 }
 
 function currentOpts() {
@@ -2722,46 +2721,67 @@ async function runPreview({ text, voice, speed, device, dtype }, state, emit) {
   }
 }
 
-// Puts items in order into groups of at most `limit` seconds (0 = no limit). An
-// item longer than that by itself still gets a group of its own.
+// Puts items in order into as few groups of at most `limit` seconds as will
+// hold them (0 = no limit), and of all the ways to do that takes the most even
+// one, so that a book just over the limit isn't cut into a full file and a scrap.
+// An item gets a group to itself if it is over the limit or marked `alone`.
 function packBySeconds(items, limit) {
-  const packs = [];
-  let seconds = 0;
-  for (const item of items) {
-    if (!packs.length || (limit > 0 && seconds + item.seconds > limit)) { packs.push([]); seconds = 0; }
-    packs[packs.length - 1].push(item);
-    seconds += item.seconds;
+  if (!items.length) return [];
+  if (!(limit > 0)) return [items];
+  // best[n]: the best way to group the first n items, whose last group starts at
+  // `start`. For the same number of groups, a smaller sum of squares is more even.
+  const best = [{ groups: 0, squares: 0 }];
+  for (let end = 1; end <= items.length; end++) {
+    let seconds = 0;
+    for (let start = end - 1; start >= 0; start--) {
+      seconds += items[start].seconds;
+      if (start < end - 1 && (seconds > limit || items[start].alone || items[end - 1].alone)) break;
+      const groups = best[start].groups + 1, squares = best[start].squares + seconds ** 2;
+      const b = best[end];
+      if (!b || groups < b.groups || (groups === b.groups && squares < b.squares)) best[end] = { groups, squares, start };
+    }
   }
+  const packs = [];
+  for (let end = items.length; end > 0; end = best[end].start) packs.unshift(items.slice(best[end].start, end));
   return packs;
 }
 
 // chapters: [{ title, pieces: [text] }]. What comes back is one file per
 // chapter, then the complete book, or volumes of it if it is longer than
-// maxFileSeconds. A book of one file is just the complete book.
+// maxFileSeconds. A book of one chapter is only the latter, and an M4B has its
+// chapters inside it, so neither gets chapter files.
 async function runGenerate(request, state, emit) {
   const { jobId, chapters, voice, speed, format, device, dtype, docTitle, maxFileSeconds } = request;
   try {
     await ensureModel(device, dtype, state, emit);
     const t0 = Date.now();
     const totalChars = chapters.reduce((n, c) => c.pieces.reduce((m, text) => m + text.length, n), 0) || 1;
-    const marks = []; // where each chapter starts, for M4B
+    const wantChapterFiles = chapters.length > 1 && format !== "m4b";
     // Audio is kept as PCM, or for MP3 already encoded. MP3 frames simply
     // follow one another, so joining those saves encoding everything again for
     // each file it is in, and keeping hours of raw audio in memory.
-    const files = []; // { audio: [...], seconds }
+    const files = []; // { title, audio: [...], seconds, alone }: a chapter, or part of one
     const join = items => ({
       audio: items.flatMap(x => x.audio),
       seconds: items.reduce((n, x) => n + x.seconds, 0),
     });
-    const toBlob = audio => (format === "mp3" ? new Blob(audio, { type: "audio/mpeg" })
-      : format === "m4b" ? encodeM4b(audio, marks, docTitle)
-      : encodeWav(audio));
+    const toBlob = (items, title) => {
+      const { audio } = join(items);
+      if (format === "mp3") return new Blob(audio, { type: "audio/mpeg" });
+      if (format === "wav") return encodeWav(audio);
+      let startSample = 0;
+      const marks = items.map(x => {
+        const mark = { title: x.title, startSample };
+        startSample += Math.round(x.seconds * SAMPLE_RATE);
+        return mark;
+      });
+      return encodeM4b(audio, marks, title);
+    };
     let doneChars = 0, totalSamples = 0, chapterFiles = 0;
 
     for (let i = 0; i < chapters.length && !state.cancelled; i++) {
       const { title, pieces } = chapters[i];
       const label = title || (chapters.length > 1 ? "Part " + (i + 1) : "Audiobook");
-      marks.push({ title: label, startSample: totalSamples });
 
       const made = [];
       for (let k = 0; k < pieces.length && !state.cancelled; k++) {
@@ -2782,28 +2802,33 @@ async function runGenerate(request, state, emit) {
       }
       if (state.cancelled) break;
 
-      // Normally one file. A chapter too long for one is cut between pieces.
+      // Normally one file. A chapter too long for one is cut between pieces, and
+      // its parts then stay out of volumes with other chapters, so that every
+      // volume starts at the start of a chapter if it possibly can.
       const packs = packBySeconds(made, maxFileSeconds);
       packs.forEach((pack, k) => {
-        const file = join(pack);
+        const parts = packs.length, part = parts > 1 ? k + 1 : 0;
+        const file = { ...join(pack), title: part ? `${label} (part ${part} of ${parts})` : label, alone: parts > 1 };
         files.push(file);
-        if (format === "m4b" || (chapters.length === 1 && packs.length === 1)) return;
+        if (!wantChapterFiles) return;
         chapterFiles++;
         emit({ evt: "chapterDone", jobId, label, number: i + 1, count: chapters.length,
-          part: packs.length > 1 ? k + 1 : 0, parts: packs.length, blob: toBlob(file.audio), seconds: file.seconds });
+          part, parts, blob: toBlob([file]), seconds: file.seconds });
       });
     }
 
     if (state.cancelled) { emit({ evt: "cancelled", jobId }); return; }
     if (!files.length) throw new Error("No audio was produced.");
 
-    // If no two files fit in a volume together, volumes would only repeat them.
+    // If no two chapters fit in a volume together, volumes would only be the
+    // chapter files over again.
     const packed = packBySeconds(files, maxFileSeconds);
-    const volumes = packed.length > 1 && packed.length === files.length ? [] : packed;
+    const volumes = chapterFiles && packed.length > 1 && packed.length === files.length ? [] : packed;
     volumes.forEach((pack, k) => {
-      const { audio, seconds } = join(pack);
-      emit({ evt: "bookDone", jobId, volume: volumes.length > 1 ? k + 1 : 0, volumes: volumes.length,
-        blob: toBlob(audio), seconds, hasChapterFiles: chapterFiles > 0 });
+      const volume = volumes.length > 1 ? k + 1 : 0;
+      emit({ evt: "bookDone", jobId, volume, volumes: volumes.length,
+        blob: toBlob(pack, volume ? `${docTitle}, volume ${volume} of ${volumes.length}` : docTitle),
+        seconds: join(pack).seconds, hasChapterFiles: chapterFiles > 0 });
     });
     emit({ evt: "done", jobId, device, dtype, volumes: volumes.length });
   } catch (err) {
@@ -2912,6 +2937,9 @@ function fmtTime(s) {
 
 const objectUrls = [];
 const zipFiles = []; // { name, blob } for what the zip button packs: not every track, see bookDone
+
+// Padded so that the files sort in order.
+const padNumber = (n, count) => String(n).padStart(String(count).length, "0");
 
 // zipName: its path in the .zip, or null to leave it out of there. onTop lists
 // it above the chapters rather than after them.
@@ -3123,16 +3151,15 @@ const JOB_EVENTS = {
   },
   encoding({ book }, msg) { log(`${book.label}[${msg.index + 1}/${msg.count}] ${msg.label} — encoding MP3…`); },
   chapterDone({ book, request }, msg) {
-    // Padded so that the files sort in order, 100 chapters or more included.
-    const number = String(msg.number).padStart(Math.max(2, String(msg.count).length), "0");
-    const file = `${number}-${slugify(msg.label, "part-" + number)}${msg.part ? "-part-" + msg.part : ""}.${request.format}`;
+    const number = padNumber(msg.number, Math.max(10, msg.count));
+    const file = `${number}-${slugify(msg.label, "part-" + number)}${msg.part ? "-part-" + padNumber(msg.part, msg.parts) : ""}.${request.format}`;
     addTrack(book.label + msg.label + (msg.part ? ` (part ${msg.part} of ${msg.parts})` : ""),
       book.flatPrefix + file, msg.blob, msg.seconds, { isChapter: true, zipName: book.zipPrefix + file });
   },
   bookDone({ book, request }, msg) {
-    const file = `${request.docTitle}${msg.volume ? "-volume-" + msg.volume : ""}.${request.format}`;
+    const file = `${request.docTitle}${msg.volume ? "-volume-" + padNumber(msg.volume, msg.volumes) : ""}.${request.format}`;
     addTrack(book.label + (msg.volume ? `Volume ${msg.volume} of ${msg.volumes}` : "Complete book"), file, msg.blob, msg.seconds,
-      { onTop: book.count <= 1, zipName: msg.hasChapterFiles ? null : file });
+      { onTop: book.count <= 1, zipName: msg.hasChapterFiles ? null : (msg.volume ? book.zipPrefix : "") + file });
   },
   done: finishJob,
   cancelled: finishJob,
@@ -3254,7 +3281,7 @@ async function generate() {
       log(`Done — ${generated > 1 ? generated + " books" : "audiobook"} generated in ` +
         `${((performance.now() - t0) / 1000).toFixed(1)}s on ${backend.device}.` +
         (skipped > 0 ? ` Skipped ${skipped} that had no readable text or wasn't ready.` : "") +
-        (tooLong ? ` Longer than ${settings.maxFileSeconds / 3600} h (Max MP3 length), so there is no single complete file.` : ""));
+        (tooLong ? ` Longer than ${settings.maxFileSeconds / 3600} h (Max file length), so there is no single complete file.` : ""));
     }
   } catch (e) {
     console.error(e);

@@ -259,13 +259,21 @@ PCM and runs about 170 MB per hour, so prefer MP3 for anything long.
 
 **Max chunk length** caps how long any single piece handed to the model can
 be, independent of chapter splitting — a chapter (or, with "Don't split," the
-whole book) estimated to run past this many minutes is cut further into
-numbered parts ("Chapter 3 (1/2)", "Chapter 3 (2/2)") so no one synthesis call
-gets large enough to make the worker sit there with no progress for a long
-stretch. Cuts land on a paragraph break wherever one exists; only a single
-paragraph that alone exceeds the limit falls back to a sentence break. Set it
-to 0 to turn the cap off. Defaults to 10 minutes, and — like the other
-settings — it's remembered between visits.
+whole book) estimated to run past this many minutes is generated in several
+pieces, so no one synthesis call gets large enough to make the worker sit there
+with no progress for a long stretch. Cuts land on a paragraph break wherever one
+exists; only a single paragraph that alone exceeds the limit falls back to a
+sentence break. The pieces are joined again before saving, so this never changes
+which files you get. Set it to 0 to turn the cap off. Defaults to 10 minutes,
+and — like the other settings — it's remembered between visits.
+
+**Max MP3 length** keeps a long book from becoming one enormous file: an hour is
+about 58 MB, so ten hours would be 576 MB. A complete book longer than this is
+saved as volumes instead ("Volume 1 of 5"), always cut between chapters. A
+single chapter longer than the limit is saved in parts, cut at a paragraph. When
+no two chapters fit in a volume together you get just the chapter files, since
+volumes would only repeat them. Defaults to 2 hours; 0 means no limit. It doesn't
+apply to WAV or M4B.
 
 **M4B** produces a single file with real, seekable chapter markers built in —
 the format most audiobook and podcast apps expect — instead of a folder of
@@ -277,8 +285,10 @@ file, it never produces separate per-chapter files the way MP3/WAV do — only
 the combined file.
 
 Once generation finishes, **Download every file** fires off a browser
-download for each track in turn, and **Download all as .zip** bundles all
-of them — the combined file and every chapter — into one `.zip` next to it.
+download for each track in turn. **Download chapters as .zip** bundles the
+chapter files into one `.zip`, without the complete book or its volumes, which
+are the same audio over again; for a book that is only one file, the button says
+**Download as .zip** and that file is what goes in.
 The zip is written client-side with no library: the audio is already MP3,
 WAV or M4B, so there is nothing to gain from recompressing it, and a plain
 uncompressed (STORE) archive needs only a small amount of bookkeeping.
@@ -304,7 +314,7 @@ voice, speed and format are currently set in Section 2 for all of them. Each
 book's tracks appear under their own heading, and the already-loaded model
 carries over from one book to the next rather than reloading — only the
 first book in a run pays for the model download. **Download every file** and
-**Download all as .zip** cover the whole batch; the zip nests each book's
+the `.zip` button cover the whole batch; the zip nests each book's
 chapter files under their own folder.
 
 Drop a single file with nothing already queued and it behaves exactly as

@@ -234,7 +234,12 @@
       <div>
         <label for="maxChunk">Max chunk length (min)</label>
         <input type="number" id="maxChunk" value="10" min="0" max="120" step="1"
-               title="A chapter longer than this is further split so no single piece gets too large to synthesize smoothly. 0 = no limit.">
+               title="A chapter longer than this is generated in several pieces, so no single one gets too large to synthesize smoothly. The pieces are joined again: you still get one file per chapter. 0 = no limit.">
+      </div>
+      <div>
+        <label for="maxFile">Max MP3 length (hours)</label>
+        <input type="number" id="maxFile" value="2" min="0" max="48" step="0.5"
+               title="A complete book longer than this is saved as several volumes, cut between chapters, instead of one very large MP3. An hour is about 58 MB. 0 = no limit.">
       </div>
       <div>
         <label for="device">Device</label>
@@ -299,7 +304,7 @@
     <h2>4 · Result</h2>
     <div class="row" style="margin-bottom:8px">
       <button id="dlAll">Download every file</button>
-      <button id="dlZip">Download all as .zip</button>
+      <button id="dlZip" title="Without the complete book when there are chapter files, since that is the same audio again.">Download as .zip</button>
     </div>
     <div id="tracks"></div>
   </section>
@@ -689,7 +694,8 @@ function splitLongSections(sections, maxWords) {
       const text = atomsInPart
         .map((a, j) => a.text + (j < atomsInPart.length - 1 ? (a.endsParagraph ? "\n\n" : " ") : ""))
         .join("");
-      out.push({ ...s, text, title: s.title ? `${s.title} (${i + 1}/${parts.length})` : s.title });
+      out.push({ ...s, text, title: s.title ? `${s.title} (${i + 1}/${parts.length})` : s.title,
+        piece: { index: i, chapterTitle: s.title } });
     });
   }
   return out;
@@ -702,6 +708,17 @@ function sectionsWithText(tokens, level, opts) {
     .map(s => ({ ...s, text: tokensToSpeech(s.tokens, opts).trim() }))
     .filter(s => s.text);
   return splitLongSections(mergeShortSections(sections), opts?.maxChunkWords);
+}
+
+// Undoes splitLongSections for everything but the synthesis itself: the pieces
+// are how a long chapter is generated, not how it should be saved.
+function groupChapters(sections) {
+  const chapters = [];
+  for (const s of sections) {
+    if (s.piece?.index > 0) chapters[chapters.length - 1].pieces.push(s.text);
+    else chapters.push({ title: s.piece ? s.piece.chapterTitle : s.title, pieces: [s.text] });
+  }
+  return chapters;
 }
 
 function mdToSpeech(md, opts = {}) {
@@ -1953,7 +1970,7 @@ const $ = id => document.getElementById(id);
 const els = {
   drop: $("drop"), file: $("file"), md: $("md"), stats: $("stats"), queue: $("queue"),
   voice: $("voice"), speed: $("speed"), format: $("format"), split: $("split"),
-  maxChunk: $("maxChunk"),
+  maxChunk: $("maxChunk"), maxFile: $("maxFile"),
   device: $("device"), dtype: $("dtype"), code: $("code"), tables: $("tables"),
   numberLists: $("numberLists"), preview: $("preview"),
   previewVoice: $("previewVoice"), previewAudio: $("previewAudio"),
@@ -1993,7 +2010,7 @@ if (location.protocol === "file:") els.fileHint.classList.remove("hidden");
  * in a past run (results) are never persisted, only how to speak it. */
 
 const SETTINGS_KEY = "zab-settings";
-const SETTINGS_FIELDS = ["voice", "speed", "format", "split", "maxChunk", "device", "dtype", "code", "tables"];
+const SETTINGS_FIELDS = ["voice", "speed", "format", "split", "maxChunk", "maxFile", "device", "dtype", "code", "tables"];
 
 // A value the control doesn't accept (an option since removed, a hand-edited
 // entry) would leave it blank, so those keep the default instead.
@@ -2052,16 +2069,24 @@ function currentSpeed() {
   return Math.min(+els.speed.max, Math.max(+els.speed.min, +els.speed.value || 1));
 }
 
+// How long one saved file may be; 0 = no limit. MP3 only: an M4B is one file by
+// design, and WAV is for editing rather than for listening on a phone.
+function maxFileSeconds() {
+  return els.format.value === "mp3" ? Math.max(0, +els.maxFile.value || 0) * 3600 : 0;
+}
+
 function currentOpts() {
-  const maxChunkMinutes = +els.maxChunk.value || 0; // 0 = no limit
+  // A file can only be cut between pieces, so a piece may not be longer than
+  // one either. 0 = no limit, for both.
+  const limits = [+els.maxChunk.value || 0, maxFileSeconds() / 60].filter(minutes => minutes > 0);
   return {
     code: els.code.value,
     tables: els.tables.value,
     numberLists: els.numberLists.checked,
     // Minutes -> words depends on speed, same as the duration estimate below,
     // so a chunk actually comes out around the length the user asked for.
-    maxChunkWords: maxChunkMinutes > 0
-      ? Math.round(maxChunkMinutes * WORDS_PER_MINUTE * currentSpeed())
+    maxChunkWords: limits.length
+      ? Math.max(1, Math.round(Math.min(...limits) * WORDS_PER_MINUTE * currentSpeed()))
       : 0,
   };
 }
@@ -2101,7 +2126,7 @@ function refresh() {
 
   const words = wordCount(text);
   const mins = words / WORDS_PER_MINUTE / currentSpeed();
-  const parts = sectionsWithText(tokens, +els.split.value, opts).length;
+  const parts = groupChapters(sectionsWithText(tokens, +els.split.value, opts)).length;
   const bytes = estimateBytes(mins * 60, els.format.value);
   els.stats.textContent =
     `${words.toLocaleString()} words · ${text.length.toLocaleString()} characters · ` +
@@ -2288,7 +2313,7 @@ for (const ev of ["dragleave", "drop"]) {
 }
 els.drop.addEventListener("drop", e => { if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
 els.md.addEventListener("input", onTextInput);
-for (const el of [els.split, els.maxChunk, els.code, els.tables, els.numberLists, els.speed, els.format]) {
+for (const el of [els.split, els.maxChunk, els.maxFile, els.code, els.tables, els.numberLists, els.speed, els.format]) {
   el.addEventListener("input", refresh);
   el.addEventListener("change", refresh);
 }
@@ -2697,53 +2722,90 @@ async function runPreview({ text, voice, speed, device, dtype }, state, emit) {
   }
 }
 
-async function runGenerate({ jobId, sections, voice, speed, format, device, dtype, docTitle }, state, emit) {
+// Puts items in order into groups of at most `limit` seconds (0 = no limit). An
+// item longer than that by itself still gets a group of its own.
+function packBySeconds(items, limit) {
+  const packs = [];
+  let seconds = 0;
+  for (const item of items) {
+    if (!packs.length || (limit > 0 && seconds + item.seconds > limit)) { packs.push([]); seconds = 0; }
+    packs[packs.length - 1].push(item);
+    seconds += item.seconds;
+  }
+  return packs;
+}
+
+// chapters: [{ title, pieces: [text] }]. What comes back is one file per
+// chapter, then the complete book, or volumes of it if it is longer than
+// maxFileSeconds. A book of one file is just the complete book.
+async function runGenerate(request, state, emit) {
+  const { jobId, chapters, voice, speed, format, device, dtype, docTitle, maxFileSeconds } = request;
   try {
     await ensureModel(device, dtype, state, emit);
     const t0 = Date.now();
-    const totalChars = sections.reduce((n, s) => n + s.text.length, 0) || 1;
-    const severalParts = sections.length > 1;
-    const chapters = [];
-    // What the complete book is put together from: PCM, or for MP3 the encoded
-    // chapters. MP3 frames simply follow one another, so joining those saves
-    // encoding everything twice and keeping hours of raw audio in memory.
-    const book = [];
-    let doneChars = 0, totalSamples = 0;
+    const totalChars = chapters.reduce((n, c) => c.pieces.reduce((m, text) => m + text.length, n), 0) || 1;
+    const marks = []; // where each chapter starts, for M4B
+    // Audio is kept as PCM, or for MP3 already encoded. MP3 frames simply
+    // follow one another, so joining those saves encoding everything again for
+    // each file it is in, and keeping hours of raw audio in memory.
+    const files = []; // { audio: [...], seconds }
+    const join = items => ({
+      audio: items.flatMap(x => x.audio),
+      seconds: items.reduce((n, x) => n + x.seconds, 0),
+    });
+    const toBlob = audio => (format === "mp3" ? new Blob(audio, { type: "audio/mpeg" })
+      : format === "m4b" ? encodeM4b(audio, marks, docTitle)
+      : encodeWav(audio));
+    let doneChars = 0, totalSamples = 0, chapterFiles = 0;
 
-    for (let i = 0; i < sections.length && !state.cancelled; i++) {
-      const s = sections[i];
-      const label = s.title || (severalParts ? "Part " + (i + 1) : "Audiobook");
-      const progress = { evt: "sectionProgress", jobId, index: i, count: sections.length, label };
-      chapters.push({ title: label, startSample: totalSamples });
+    for (let i = 0; i < chapters.length && !state.cancelled; i++) {
+      const { title, pieces } = chapters[i];
+      const label = title || (chapters.length > 1 ? "Part " + (i + 1) : "Audiobook");
+      marks.push({ title: label, startSample: totalSamples });
 
-      const pcm = await synthSection(s.text, voice, speed, added => {
-        totalSamples += added;
-        const secs = totalSamples / SAMPLE_RATE;
-        const elapsed = (Date.now() - t0) / 1000;
-        emit({ ...progress, frac: (doneChars + s.text.length * 0.5) / totalChars, secs, elapsed, rtf: elapsed / Math.max(secs, 0.001) });
-      }, state);
-      doneChars += s.text.length;
-      emit({ ...progress, frac: doneChars / totalChars });
-      if (state.cancelled || !pcm.length) continue;
-
-      if (format === "mp3") emit({ ...progress, evt: "encoding" });
-      const mp3 = format === "mp3" ? await encodeMp3(pcm, SAMPLE_RATE, 128, () => state.cancelled) : null;
-      if (state.cancelled) continue;
-      book.push(mp3 || pcm);
-      if (severalParts && format !== "m4b") {
-        emit({ evt: "sectionDone", jobId, label, n: String(i + 1).padStart(2, "0"),
-          blob: mp3 || encodeWav(pcm), seconds: pcm.length / SAMPLE_RATE });
+      const made = [];
+      for (let k = 0; k < pieces.length && !state.cancelled; k++) {
+        const progress = { evt: "sectionProgress", jobId, index: i, count: chapters.length,
+          label: pieces.length > 1 ? `${label} (${k + 1}/${pieces.length})` : label };
+        const pcm = await synthSection(pieces[k], voice, speed, added => {
+          totalSamples += added;
+          const secs = totalSamples / SAMPLE_RATE;
+          const elapsed = (Date.now() - t0) / 1000;
+          emit({ ...progress, frac: (doneChars + pieces[k].length * 0.5) / totalChars, secs, elapsed, rtf: elapsed / Math.max(secs, 0.001) });
+        }, state);
+        doneChars += pieces[k].length;
+        emit({ ...progress, frac: doneChars / totalChars });
+        if (state.cancelled || !pcm.length) continue;
+        if (format === "mp3") emit({ ...progress, evt: "encoding" });
+        const audio = format === "mp3" ? await encodeMp3(pcm, SAMPLE_RATE, 128, () => state.cancelled) : pcm;
+        made.push({ audio: [audio], seconds: pcm.length / SAMPLE_RATE });
       }
+      if (state.cancelled) break;
+
+      // Normally one file. A chapter too long for one is cut between pieces.
+      const packs = packBySeconds(made, maxFileSeconds);
+      packs.forEach((pack, k) => {
+        const file = join(pack);
+        files.push(file);
+        if (format === "m4b" || (chapters.length === 1 && packs.length === 1)) return;
+        chapterFiles++;
+        emit({ evt: "chapterDone", jobId, label, number: i + 1, count: chapters.length,
+          part: packs.length > 1 ? k + 1 : 0, parts: packs.length, blob: toBlob(file.audio), seconds: file.seconds });
+      });
     }
 
     if (state.cancelled) { emit({ evt: "cancelled", jobId }); return; }
-    if (!book.length) throw new Error("No audio was produced.");
+    if (!files.length) throw new Error("No audio was produced.");
 
-    const blob = format === "mp3" ? new Blob(book, { type: "audio/mpeg" })
-      : format === "m4b" ? encodeM4b(book, chapters, docTitle)
-      : encodeWav(book);
-    emit({ evt: "bookDone", jobId, blob, seconds: totalSamples / SAMPLE_RATE });
-    emit({ evt: "done", jobId, device, dtype });
+    // If no two files fit in a volume together, volumes would only repeat them.
+    const packed = packBySeconds(files, maxFileSeconds);
+    const volumes = packed.length > 1 && packed.length === files.length ? [] : packed;
+    volumes.forEach((pack, k) => {
+      const { audio, seconds } = join(pack);
+      emit({ evt: "bookDone", jobId, volume: volumes.length > 1 ? k + 1 : 0, volumes: volumes.length,
+        blob: toBlob(audio), seconds, hasChapterFiles: chapterFiles > 0 });
+    });
+    emit({ evt: "done", jobId, device, dtype, volumes: volumes.length });
   } catch (err) {
     emit({ evt: "error", jobId, message: err.message || String(err), device });
   }
@@ -2763,7 +2825,7 @@ const WORKER_FUNCTIONS = [
   toPcm16, pcmChunks, concatFloat32, encodeWav, yieldToPage, encodeMp3,
   beU32, beU16, asciiBytes, concatBytes, makeMp4Writer, patchU32, buildM4bParts, encodeM4b,
   makeModelCache, installModelCache, assetBytes, assetUrl, importAsset, loadEngine, importKokoro,
-  loadModel, releaseModel, ensureModel, synthSection, runPreview, runGenerate, handleSynthesis,
+  loadModel, releaseModel, ensureModel, synthSection, runPreview, packBySeconds, runGenerate, handleSynthesis,
 ];
 const WORKER_SRC = [
   '"use strict";',
@@ -2849,14 +2911,16 @@ function fmtTime(s) {
 }
 
 const objectUrls = [];
-const trackFiles = []; // { name, blob } for every track currently listed, for the zip button
+const zipFiles = []; // { name, blob } for what the zip button packs: not every track, see bookDone
 
-function addTrack(name, filename, blob, seconds, { first = false, zipName = filename } = {}) {
+// zipName: its path in the .zip, or null to leave it out of there. onTop lists
+// it above the chapters rather than after them.
+function addTrack(name, filename, blob, seconds, { onTop = false, isChapter = false, zipName = filename } = {}) {
   const url = URL.createObjectURL(blob);
   objectUrls.push(url);
 
   const div = document.createElement("div");
-  div.className = "track";
+  div.className = isChapter ? "track chapter" : "track";
   const top = document.createElement("div");
   top.className = "top";
   const b = document.createElement("b");
@@ -2877,8 +2941,9 @@ function addTrack(name, filename, blob, seconds, { first = false, zipName = file
   audio.src = url;
   div.append(top, audio);
 
-  if (first) { els.tracks.prepend(div); trackFiles.unshift({ name: zipName, blob }); }
-  else { els.tracks.appendChild(div); trackFiles.push({ name: zipName, blob }); }
+  els.tracks.insertBefore(div, onTop ? els.tracks.querySelector(".chapter") : null);
+  if (zipName) zipFiles.push({ name: zipName, blob });
+  if (isChapter) els.dlZip.textContent = "Download chapters as .zip";
   els.results.classList.remove("hidden");
 }
 
@@ -3057,13 +3122,17 @@ const JOB_EVENTS = {
     log(`${book.label}[${msg.index + 1}/${msg.count}] ${msg.label}${suffix}`);
   },
   encoding({ book }, msg) { log(`${book.label}[${msg.index + 1}/${msg.count}] ${msg.label} — encoding MP3…`); },
-  sectionDone({ book, request }, msg) {
-    const file = `${msg.n}-${slugify(msg.label, "part-" + msg.n)}.${request.format}`;
-    addTrack(book.label + msg.label, book.flatPrefix + file, msg.blob, msg.seconds, { zipName: book.zipPrefix + file });
+  chapterDone({ book, request }, msg) {
+    // Padded so that the files sort in order, 100 chapters or more included.
+    const number = String(msg.number).padStart(Math.max(2, String(msg.count).length), "0");
+    const file = `${number}-${slugify(msg.label, "part-" + number)}${msg.part ? "-part-" + msg.part : ""}.${request.format}`;
+    addTrack(book.label + msg.label + (msg.part ? ` (part ${msg.part} of ${msg.parts})` : ""),
+      book.flatPrefix + file, msg.blob, msg.seconds, { isChapter: true, zipName: book.zipPrefix + file });
   },
   bookDone({ book, request }, msg) {
-    addTrack(`${book.label}Complete book`, `${request.docTitle}.${request.format}`, msg.blob, msg.seconds,
-      { first: book.count <= 1 });
+    const file = `${request.docTitle}${msg.volume ? "-volume-" + msg.volume : ""}.${request.format}`;
+    addTrack(book.label + (msg.volume ? `Volume ${msg.volume} of ${msg.volumes}` : "Complete book"), file, msg.blob, msg.seconds,
+      { onTop: book.count <= 1, zipName: msg.hasChapterFiles ? null : file });
   },
   done: finishJob,
   cancelled: finishJob,
@@ -3119,7 +3188,8 @@ function clearResults() {
   els.results.classList.add("hidden");
   els.tracks.innerHTML = "";
   for (const u of objectUrls.splice(0)) URL.revokeObjectURL(u);
-  trackFiles.length = 0;
+  zipFiles.length = 0;
+  els.dlZip.textContent = "Download as .zip";
 }
 
 function addBookDivider(text) {
@@ -3147,23 +3217,23 @@ async function generate() {
   clearResults();
   const several = books.length > 1;
   const opts = currentOpts();
-  const settings = { voice: els.voice.value, speed: currentSpeed(), format: els.format.value };
+  const settings = { voice: els.voice.value, speed: currentSpeed(), format: els.format.value, maxFileSeconds: maxFileSeconds() };
   const splitLevel = +els.split.value;
   const t0 = performance.now();
-  let generated = 0;
+  let generated = 0, tooLong = false;
 
   try {
     let backend = await pickBackend();
     for (let i = 0; i < books.length && !cancelled; i++) {
       const { body, title } = stripFrontMatter(books[i].markdown);
       const docTitle = title ? slugify(title, books[i].title) : books[i].title;
-      const sections = sectionsWithText(tokenizeMarkdown(body), splitLevel, opts)
-        .map(s => ({ title: s.title, text: capLongRuns(s.text) }));
-      if (!sections.length) continue;
+      const chapters = groupChapters(sectionsWithText(tokenizeMarkdown(body), splitLevel, opts))
+        .map(c => ({ title: c.title, pieces: c.pieces.map(text => capLongRuns(text)) }));
+      if (!chapters.length) continue;
 
       resultsName = batch ? "audiobooks" : docTitle;
       if (several) addBookDivider(`Book ${i + 1} of ${books.length}: ${docTitle}`);
-      const result = await runGenerateJob({ ...settings, ...backend, docTitle, sections }, {
+      const result = await runGenerateJob({ ...settings, ...backend, docTitle, chapters }, {
         index: i, count: books.length,
         label: several ? `Book ${i + 1}/${books.length} — ` : "",
         flatPrefix: several ? `${docTitle}-` : "",
@@ -3171,6 +3241,7 @@ async function generate() {
       });
       if (result.evt !== "done") break;
       generated++;
+      tooLong ||= result.volumes !== 1;
       // What it really ran on, so that after a fallback the rest of a batch
       // goes straight to the device and precision that work.
       backend = { device: result.device, dtype: result.dtype };
@@ -3182,7 +3253,8 @@ async function generate() {
     else {
       log(`Done — ${generated > 1 ? generated + " books" : "audiobook"} generated in ` +
         `${((performance.now() - t0) / 1000).toFixed(1)}s on ${backend.device}.` +
-        (skipped > 0 ? ` Skipped ${skipped} that had no readable text or wasn't ready.` : ""));
+        (skipped > 0 ? ` Skipped ${skipped} that had no readable text or wasn't ready.` : "") +
+        (tooLong ? ` Longer than ${settings.maxFileSeconds / 3600} h (Max MP3 length), so there is no single complete file.` : ""));
     }
   } catch (e) {
     console.error(e);
@@ -3221,14 +3293,14 @@ function uniqueZipNames(files) {
 }
 
 els.dlZip.addEventListener("click", async () => {
-  if (!trackFiles.length) return;
+  if (!zipFiles.length) return;
   const prevText = els.dlZip.textContent;
   els.dlZip.disabled = true;
   els.dlZip.textContent = "Zipping…";
   try {
-    const names = uniqueZipNames(trackFiles);
+    const names = uniqueZipNames(zipFiles);
     const entries = await Promise.all(
-      trackFiles.map((f, i) => blobToZipEntry(names[i], f.blob))
+      zipFiles.map((f, i) => blobToZipEntry(names[i], f.blob))
     );
     const zip = createZip(entries);
     const url = URL.createObjectURL(zip);
@@ -3269,7 +3341,7 @@ window.ZAB = {
   stripFrontMatter, tokenizeMarkdown, inlineToSpeech, tokensToSpeech,
   splitSections, mdToSpeech, slugify, decodeEntities, capLongRuns, MAX_RUN,
   MIN_SECTION_WORDS, wordCount, mergeShortSections, sectionsWithText,
-  WORDS_PER_MINUTE, splitLongSections,
+  WORDS_PER_MINUTE, splitLongSections, groupChapters, packBySeconds,
   makeModelCache, installModelCache, assetBytes, assetUrl, importAsset,
   pdfPagesToMarkdown, pdfExtractPages, pdfToMarkdown, looksScanned,
   isPrivateUse, codeRuns, digitPlan, decodePages, looksLetterspaced, rejoinSpacedText,
@@ -3278,7 +3350,7 @@ window.ZAB = {
   pagePitch, furnitureCandidates,
   encodeWav, encodeMp3, toPcm16, concatFloat32, SAMPLE_RATE,
   crc32, dosDateTime, createZip, uniqueZipNames, blobToZipEntry, addTrack,
-  encodeM4b,
+  encodeM4b, runGenerate,
   htmlDocToMarkdown, epubFilesToMarkdown,
   estimateBytes,
 };

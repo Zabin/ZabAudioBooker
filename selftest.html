@@ -556,6 +556,45 @@ step({
   },
 });
 
+step({
+  id: "files", title: "A book comes out as the right set of files",
+  why: "Automated: the real job runner, with a stand-in voice that says one second per word, so every length is known.",
+  kind: "auto",
+  run: async () => {
+    const { runGenerate, groupChapters, sectionsWithText, tokenizeMarkdown } = appWin.ZAB;
+    const make = async (chapters, { format = "wav", max = 0 } = {}) => {
+      const state = {
+        ttsKey: "wasm|q8", cancelled: false,
+        TextSplitterStream: class { push(t) { this.text = t; } close() {} },
+        tts: { async *stream(s) { await null; for (const _ of s.text.split(" ")) yield { audio: { audio: new Float32Array(24000).fill(0.1) } }; } },
+      };
+      const out = [];
+      await runGenerate({ jobId: 1, chapters, voice: "v", speed: 1, format, device: "wasm", dtype: "q8", docTitle: "book", maxFileSeconds: max },
+        state, m => {
+          if (m.evt === "error") throw new Error(m.message);
+          if (m.evt === "chapterDone") out.push(`${m.label}${m.part ? "." + m.part : ""}=${m.seconds}`);
+          if (m.evt === "bookDone") { out.push(`${m.volume ? "vol" + m.volume : "book"}=${m.seconds}`); assertEqual(m.hasChapterFiles, out[0] !== "book=" + m.seconds, "whether the zip should leave the complete book out"); }
+        });
+      return out.join(" ");
+    };
+    const ch = (title, ...words) => ({ title, pieces: words.map(n => Array(n).fill("w").join(" ")) });
+
+    assertEqual(await make([ch("A", 2, 2, 1), ch("B", 3)]), "A=5 B=3 book=8", "a chapter made in pieces should be one file");
+    assertEqual(await make([ch("A", 2, 2)]), "book=4", "one chapter is just the complete book");
+    assertEqual(await make([ch("A", 3), ch("B", 3), ch("C", 3)], { max: 7 }), "A=3 B=3 C=3 vol1=6 vol2=3", "a long book should be cut into volumes between chapters");
+    assertEqual(await make([ch("A", 3), ch("B", 3)], { max: 6 }), "A=3 B=3 book=6", "a book of exactly the limit is not too long");
+    assertEqual(await make([ch("A", 5), ch("B", 5)], { max: 7 }), "A=5 B=5", "volumes of one chapter each would only repeat the chapters");
+    assertEqual(await make([ch("A", 3, 3, 3)], { max: 7 }), "A.1=6 A.2=3", "a chapter too long for one file should be cut between its pieces");
+    assertEqual(await make([ch("A", 2, 2), ch("B", 3)], { format: "m4b" }), "book=7", "an M4B is always the one file");
+
+    const words = Array.from({ length: 12 }, () => "Ten words are in this one short sentence right here.").join("\n\n");
+    const chapters = groupChapters(sectionsWithText(tokenizeMarkdown(`## One\n\n${words}\n\n## Two\n\n${words}`), 2, { maxChunkWords: 50 }));
+    assertEqual(chapters.map(c => c.title).join(), "One,Two", "pieces should be grouped back under their own chapter, without a number in the title");
+    assertTrue(chapters.every(c => c.pieces.length > 1), "while still being generated in several pieces");
+    return "Pieces join into chapters, long books into volumes, and nothing is saved twice.";
+  },
+});
+
 group("Settings — instant");
 
 step({

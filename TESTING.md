@@ -139,10 +139,11 @@ rules are opinions — tell me where mine are wrong.
 - [ ] **Don't split** gives exactly one file.
 - [ ] The complete book plays end to end without gaps or repeats at the joins.
 - [ ] With a long chapter (or "Don't split" on a long book) and **Max chunk
-      length** set low (e.g. 2), the chapter comes out as several numbered
-      parts (`Chapter One (1/3)`, etc.) instead of one long one, and the
-      complete book still plays end to end without gaps or repeats at those
-      extra joins. Setting it to `0` turns the cap off again.
+      length** set low (e.g. 2), the progress line counts through the pieces
+      (`Chapter One (1/3)`, etc.) but the chapter is still saved as one file,
+      without gaps or repeats at the joins. Setting it to `0` turns the cap off.
+- [ ] With **Max MP3 length** set lower than the book (e.g. 0.1), you get
+      volumes instead of one complete book, each starting on a chapter.
 
 ### 4. Formats
 
@@ -154,8 +155,8 @@ rules are opinions — tell me where mine are wrong.
       actually appear and are navigable — try it in more than one player
       (e.g. VLC or a phone's audiobook/podcast app), since this is the least
       proven part of the whole app (see above).
-- [ ] **Download all as .zip** produces one `.zip` that your OS opens
-      normally, containing the complete book and every chapter file, and
+- [ ] **Download chapters as .zip** produces one `.zip` that your OS opens
+      normally, containing every chapter file but not the complete book, and
       each one plays back correctly after extracting.
 
 ### 5. Settings
@@ -246,7 +247,7 @@ Use a real `.epub`, ideally one with a proper table of contents.
 - [ ] The **Generate** button reads "Generate N audiobooks" with 2+ queued.
       Clicking it produces every book's tracks, each under its own heading,
       without redownloading the model between books.
-- [ ] **Download all as .zip** with a batch produces one zip with each book's
+- [ ] The `.zip` button with a batch produces one zip with each book's
       files under its own folder.
 - [ ] Dropping a single file with nothing queued still behaves exactly as
       before — straight into the box, no queue shown.

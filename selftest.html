@@ -274,9 +274,10 @@ step({
       ["2 * 3 * 4 is 24.", "2 * 3 * 4 is 24.", "asterisks that are not emphasis"],
       ["1. First\n   - sub\n2. Second", "1. First.\n\nsub.\n\n2. Second.", "numbering that carries on after a nested list"],
       ["It ended in\n1984. The year was cold.", "It ended in 1984. The year was cold.", "a line that happens to start with a number"],
-      ["1. Run:\n\n    ```bash\n    npm install\n    ```\n\n2. Done", "1. Run:.\n\n2. Done.", "a code block inside a list item"],
+      ["1. Run:\n\n    ```bash\n    npm install\n    ```\n\n2. Done", "1. Run.\n\n2. Done.", "a code block inside a list item"],
       ["```inline``` code first\n\nNext.", "inline code first.\n\nNext.", "a line starting with inline code"],
-      ["Totals:\n| a | b |\n|---|---|\n| 1 | x \\| y |", "Totals:.\n\na: 1, b: x | y.", "a table right after a paragraph"],
+      ["He said \u201cgo.\u201d", "He said \u201cgo.\u201d", "a sentence that already ends inside a curly quote"],
+      ["Totals:\n| a | b |\n|---|---|\n| 1 | x \\| y |", "Totals.\n\na: 1, b: x | y.", "a table right after a paragraph"],
       ["- [ ] todo\n- [x] done", "todo. done.", "a task list"],
       ["a &#99999999; b", "a b.", "an entity that names no character"],
     ];

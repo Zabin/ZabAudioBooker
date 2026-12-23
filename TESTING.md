@@ -39,16 +39,19 @@ myself.
 If numbers go missing from a converted PDF, that is the private-use case: check
 the message under the text box, which says how many glyphs could not be read.
 
-**What has not been tested here is the voice.** The machine this is built on
-cannot reach `huggingface.co`. Everything around the model has been run for real
-in a headless browser — `kokoro-js` itself, the ONNX runtime, the phonemizer, the
-MP3 encoder and pdf.js, from the same packages the page downloads — but with a
-tiny stand-in for the model weights that hums instead of speaking. So how it
-sounds, and how fast it goes with the real weights, needs a human.
+**The real voice has been run too**, on the processor at `q8`. The machine this is
+built on cannot reach `huggingface.co`, so it used a copy of the model published
+elsewhere whose size and checksum match the original.
+[docs/sample-book.md](docs/sample-book.md) was generated as MP3, as WAV in 13
+pieces and as M4B volumes, and a speech recogniser then wrote down what it heard:
+the words of the book, in order, with nothing lost or repeated at the joins. The
+other browser tests use a tiny stand-in for the model that hums instead of
+speaking. Whether it *sounds* good still needs a human ear.
 
 Specifically unverified:
 
-- The real model: its download, its speed, and whether the speech is right.
+- The real download from Hugging Face, the larger precisions (`fp32`, `fp16`, `q4`),
+  and voices other than `af_heart` and `bm_george`.
 - Whether WebGPU is actually used when it should be. On some machines a page
   can get a WebGPU adapter and a Web Worker can't, which once made every run
   silently drop to CPU speed. So WebGPU never goes through the worker:
@@ -76,10 +79,9 @@ Specifically unverified:
   handling and were fixed too: a crashed worker silently stayed dead for
   every later attempt, and a preview failure of any kind (not just a
   crash) left the Preview button stuck on "Loading…" forever with no
-  message at all. All three fixes are unit- and browser-tested; what
-  isn't tested is a real, unmocked model actually running to completion
-  under `file://`, which needs real network access this sandbox doesn't
-  have.
+  message at all. All three fixes are unit- and browser-tested, and
+  the real model has since run to completion under `file://` in Chromium.
+  Other browsers are untested.
 - Whether an M4B file shows chapters in real audiobook apps and hardware
   players. `ffprobe` reads the audio, both chapter titles and their times
   correctly. But the file carries uncompressed PCM rather than AAC (no encoder
@@ -309,6 +311,7 @@ console said something about ort-wasm" is a perfectly good bug report.
 ### Template, if it helps
 
 ```
+Version:   1.0.0 (at the bottom of the page)
 Setup:     Chrome 130 on Windows 11, NVIDIA RTX 4050
 Document:  my-notes.md, about 4000 words
 Settings:  af_heart, MP3, split at H2, device Auto

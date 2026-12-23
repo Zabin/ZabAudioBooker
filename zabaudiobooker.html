@@ -149,6 +149,7 @@
   .track audio { width: 100%; margin-top: 8px; height: 34px; }
   a.dl { font-size: 13px; color: var(--accent); text-decoration: none; font-weight: 600; }
   a.dl:hover { text-decoration: underline; }
+  footer { margin-top: 22px; color: var(--muted); font-size: 12px; text-align: center; }
   .hidden { display: none !important; }
   .queue { margin-top: 12px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .queue-item {
@@ -174,7 +175,7 @@
 <div class="wrap">
   <header>
     <h1>ZabAudioBooker</h1>
-    <p>Turn a Markdown file into an audiobook. Kokoro-82M runs entirely in your browser — nothing is uploaded.</p>
+    <p>Turn Markdown, an EPUB or a PDF into an audiobook. Kokoro-82M runs entirely in your browser — nothing is uploaded.</p>
   </header>
 
   <div id="fileHint" class="note hidden">
@@ -308,6 +309,8 @@
     </div>
     <div id="tracks"></div>
   </section>
+
+  <footer>ZabAudioBooker 1.0.0</footer>
 </div>
 
 <script type="module">
@@ -534,7 +537,10 @@ function inlineToSpeech(s, opts = {}) {
 }
 
 // Kokoro's splitter breaks on sentence boundaries, so give every block one.
-function endSentence(s) { return /[.!?]["')\]]?$/.test(s) ? s : s + "."; }
+// "as follows:" becomes "as follows.", not "as follows:.".
+function endSentence(s) {
+  return /[.!?]["'\u2019\u201d\u00bb)\]]*$/.test(s) ? s : s.replace(/[\s:;,]+$/, "") + ".";
+}
 
 // Kokoro's context is 510 phoneme tokens, and TextSplitterStream only breaks on
 // sentence boundaries. A run carrying no terminal punctuation therefore reaches
@@ -727,6 +733,7 @@ function mdToSpeech(md, opts = {}) {
 
 function slugify(s, fallback) {
   const out = (s || "").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase() // é -> e, not a gap
+    .replace(/['\u2019]/g, "") // keeper's -> keepers
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60);

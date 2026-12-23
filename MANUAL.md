@@ -59,7 +59,8 @@ You should see a page headed "ZabAudioBooker" with four numbered sections.
    see [Making several audiobooks at once](#making-several-audiobooks-at-once)
    below.
 
-   No Markdown file handy? Paste this in to try it out:
+   No Markdown file handy? Use `docs/sample-book.md` from the folder you
+   unzipped, or paste this in to try it out:
 
    ```
    # My First Audiobook
@@ -182,7 +183,7 @@ the `.zip` button both cover everything in the batch.
 | A red box saying it couldn't load the speech engine (or the MP3 encoder) | The engine isn't saved on this device yet and the internet isn't reachable — or a firewall is blocking `cdn.jsdelivr.net` or `huggingface.co`. Connect once and click Generate again; after one successful online run everything is saved and works without internet. If you only need to get audio out right now, choose WAV instead of MP3 (the encoder is a separate file). |
 | Nothing happens when you click Generate | Look for the red box. If there is none, open the browser console (see [Reporting problems](TESTING.md#how-to-capture-a-useful-error)) and check for errors. |
 | The page says the download is blocked from your filesystem | Follow the yellow hint on the page: it tells you how to serve the folder locally instead. |
-| It is very slow, or the status line said "WebGPU wasn't usable here" | Your browser couldn't get graphics-card access at all for this page (not even to try), so it's using the processor instead. This happens automatically — nothing to do — and still works, just at roughly real time (an hour of audio takes about an hour) instead of a fraction of that. If your graphics card normally works fine in this browser and generation is still slow, reload the page — this switches devices only once, at the start of a run. |
+| It is very slow, or the status line said "WebGPU wasn't usable here" | Your browser couldn't get graphics-card access at all for this page (not even to try), so it's using the processor instead. This happens automatically — nothing to do — and still works, but an hour of audio can take one to three hours instead of a few minutes. If your graphics card normally works fine in this browser and generation is still slow, reload the page — this switches devices only once, at the start of a run. |
 | The tab freezes for a bit right as generation starts, then works normally | Expected on a graphics card that works — that part runs directly rather than in the background, since it finishes fast enough that the brief pause is worth it. A tab frozen for more than a few seconds on a short document is not this; see the row above. |
 | The browser tab crashes on a very long book | The audio is held in memory while it is made. Split the document and do a few chapters at a time. |
 | A red box saying the synthesis worker crashed | Click Generate (or Preview) again — it starts a fresh attempt on its own. If it keeps happening, open the browser console (F12) and send the exact text there — that pins down the real cause much faster than guessing. |

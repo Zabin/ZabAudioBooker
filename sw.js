@@ -14,8 +14,10 @@
  * shell version; the old cache is dropped on activate.
  */
 
-const CACHE_NAME = "zab-shell-v1";
+const CACHE_PREFIX = "zab-shell-";
+const CACHE_NAME = CACHE_PREFIX + "v1";
 const SHELL_FILES = ["./zabaudiobooker.html", "./zabaudiobooker.webmanifest", "./icon.svg"];
+const SHELL_URLS = new Set(SHELL_FILES.map(f => new URL(f, self.location.href).href));
 
 self.addEventListener("install", event => {
   event.waitUntil(
@@ -26,30 +28,35 @@ self.addEventListener("install", event => {
 });
 
 self.addEventListener("activate", event => {
+  // Only this worker's own old shells. Cache Storage is shared by the whole
+  // origin, and the saved voice model and speech engine are in it too: deleting
+  // everything else here would mean downloading them again after every update.
   event.waitUntil(
     caches.keys()
-      .then(names => Promise.all(names.filter(n => n !== CACHE_NAME).map(n => caches.delete(n))))
+      .then(names => names.filter(n => n.startsWith(CACHE_PREFIX) && n !== CACHE_NAME))
+      .then(old => Promise.all(old.map(n => caches.delete(n))))
       .then(() => self.clients.claim())
   );
 });
 
 self.addEventListener("fetch", event => {
-  const req = event.request;
-  // Only the app shell, same-origin, GET requests. Everything else — CDN
-  // libraries, the model weights, cross-origin anything — passes straight
-  // through untouched.
-  if (req.method !== "GET" || new URL(req.url).origin !== self.location.origin) return;
+  // Only the app shell. Everything else — CDN libraries, the model weights,
+  // other files on this server — passes straight through untouched.
+  const url = new URL(event.request.url);
+  url.search = "";
+  url.hash = "";
+  if (event.request.method !== "GET" || !SHELL_URLS.has(url.href)) return;
 
-  event.respondWith(
-    caches.open(CACHE_NAME).then(async cache => {
-      const cached = await cache.match(req);
-      // Stale-while-revalidate: serve the cached shell instantly, and if the
-      // network is reachable, quietly refresh the cache for next time.
-      const network = fetch(req).then(res => {
-        if (res.ok) cache.put(req, res.clone());
-        return res;
-      }).catch(() => null);
-      return cached || (await network) || Response.error();
-    })
-  );
+  // Stale-while-revalidate: serve the cached shell instantly, and if the
+  // network is reachable, quietly refresh the cache for next time.
+  const network = fetch(event.request).catch(() => null);
+  event.waitUntil(network.then(async res => {
+    if (!res || !res.ok) return;
+    const copy = res.clone(); // before anything is awaited: the page is about to read the original
+    await (await caches.open(CACHE_NAME)).put(url.href, copy);
+  }).catch(() => { /* not refreshed this time; the page still got its response */ }));
+  event.respondWith((async () => {
+    const cached = await (await caches.open(CACHE_NAME)).match(url.href);
+    return cached || (await network) || Response.error();
+  })());
 });

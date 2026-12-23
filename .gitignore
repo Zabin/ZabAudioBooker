@@ -9,3 +9,6 @@
 
 # OS
 .DS_Store
+
+# The sample linked from the README
+!docs/sample.mp3

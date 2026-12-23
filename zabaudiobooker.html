@@ -149,6 +149,7 @@
   .track audio { width: 100%; margin-top: 8px; height: 34px; }
   a.dl { font-size: 13px; color: var(--accent); text-decoration: none; font-weight: 600; }
   a.dl:hover { text-decoration: underline; }
+  footer { margin-top: 22px; color: var(--muted); font-size: 12px; text-align: center; }
   .hidden { display: none !important; }
   .queue { margin-top: 12px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .queue-item {
@@ -174,7 +175,7 @@
 <div class="wrap">
   <header>
     <h1>ZabAudioBooker</h1>
-    <p>Turn a Markdown file into an audiobook. Kokoro-82M runs entirely in your browser — nothing is uploaded.</p>
+    <p>Turn Markdown, an EPUB or a PDF into an audiobook. Kokoro-82M runs entirely in your browser — nothing is uploaded.</p>
   </header>
 
   <div id="fileHint" class="note hidden">
@@ -234,7 +235,12 @@
       <div>
         <label for="maxChunk">Max chunk length (min)</label>
         <input type="number" id="maxChunk" value="10" min="0" max="120" step="1"
-               title="A chapter longer than this is further split so no single piece gets too large to synthesize smoothly. 0 = no limit.">
+               title="A chapter longer than this is generated in several pieces, so no single one gets too large to synthesize smoothly. The pieces are joined again: you still get one file per chapter. 0 = no limit.">
+      </div>
+      <div>
+        <label for="maxFile">Max file length (hours)</label>
+        <input type="number" id="maxFile" value="2" min="0" max="48" step="0.5"
+               title="A book longer than this is saved as several volumes, cut between chapters, instead of one very large file. An hour is about 58 MB as MP3, 173 MB as WAV or M4B. 0 = no limit.">
       </div>
       <div>
         <label for="device">Device</label>
@@ -299,10 +305,12 @@
     <h2>4 · Result</h2>
     <div class="row" style="margin-bottom:8px">
       <button id="dlAll">Download every file</button>
-      <button id="dlZip">Download all as .zip</button>
+      <button id="dlZip" title="Without the complete book when there are chapter files, since that is the same audio again.">Download as .zip</button>
     </div>
     <div id="tracks"></div>
   </section>
+
+  <footer>ZabAudioBooker 1.0.0</footer>
 </div>
 
 <script type="module">
@@ -328,15 +336,19 @@ const FFLATE_URL  = "https://cdn.jsdelivr.net/npm/fflate@0.8.2/+esm";
  * HTML and taking textContent would read code blocks and URLs out loud.
  * ------------------------------------------------------------------ */
 
-const RE_FENCE     = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
-const RE_ATX       = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+// Any indentation, because a fence inside a list item is indented. A backtick
+// fence can't carry another backtick on its opening line: that is inline code.
+const RE_FENCE     = /^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$/;
+const RE_ATX       = /^\s{0,3}(#{1,6})(?:\s+(.*?))?(?:\s+#+)?\s*$/;
 const RE_HR        = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 const RE_QUOTE     = /^\s{0,3}>\s?/;
-const RE_ULI       = /^(\s*)[-*+]\s+(.*)$/;
-const RE_OLI       = /^(\s*)\d{1,9}[.)]\s+(.*)$/;
-const RE_TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/;
+const RE_ULI       = /^\s*[-*+]\s+(?<item>.*)$/;
+const RE_OLI       = /^\s*(?<num>\d{1,9})[.)]\s+(?<item>.*)$/;
+const RE_TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const RE_SETEXT_H1 = /^\s{0,3}=+\s*$/;
 const RE_SETEXT_H2 = /^\s{0,3}-+\s*$/;
+// "[id]: https://example.com "Title"" — where a reference link points, not prose.
+const RE_LINK_DEF  = /^\s{0,3}\[[^\]]+\]:\s*(?:<[^>]*>|\S+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$/;
 
 const ENTITIES = {
   "&nbsp;": " ", "&mdash;": "—", "&ndash;": "–", "&hellip;": "…",
@@ -346,10 +358,16 @@ const ENTITIES = {
   "&deg;": "°", "&times;": "×",
 };
 
+// String.fromCodePoint throws on a number that is no character, and one bad
+// entity must not take the whole document down with it.
+function codePointText(cp) {
+  return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+}
+
 function decodeEntities(s) {
   for (const [k, v] of Object.entries(ENTITIES)) s = s.split(k).join(v);
-  s = s.replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(+d));
-  s = s.replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+  s = s.replace(/&#(\d+);/g, (_, d) => codePointText(+d));
+  s = s.replace(/&#x([0-9a-f]+);/gi, (_, h) => codePointText(parseInt(h, 16)));
   return s.split("&amp;").join("&"); // last, so "&amp;lt;" decodes to "&lt;" not "<"
 }
 
@@ -361,12 +379,27 @@ function stripFrontMatter(md) {
 }
 
 function splitRow(line) {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+  return line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map(c => c.trim());
+}
+
+function isTableStart(lines, i) {
+  const sep = lines[i + 1] || "";
+  return lines[i].includes("|") && sep.includes("|") && RE_TABLE_SEP.test(sep);
 }
 
 function isBlockStart(line) {
   return RE_FENCE.test(line) || RE_ATX.test(line) || RE_HR.test(line) ||
          RE_QUOTE.test(line) || RE_ULI.test(line) || RE_OLI.test(line);
+}
+
+// What ends a paragraph without a blank line. A numbered line only does so when
+// it starts a list at 1, or prose that happens to wrap just before "1984. The
+// year…" would turn into a list.
+function endsParagraph(lines, i) {
+  const num = lines[i].match(RE_OLI)?.groups.num;
+  if (num !== undefined) return +num === 1;
+  return isBlockStart(lines[i]) || RE_SETEXT_H1.test(lines[i]) || RE_SETEXT_H2.test(lines[i]) ||
+         isTableStart(lines, i);
 }
 
 function tokenizeMarkdown(md) {
@@ -380,8 +413,9 @@ function tokenizeMarkdown(md) {
 
     let m = line.match(RE_FENCE);
     if (m) {
-      const close = new RegExp("^\\s{0,3}" + m[1][0] + "{" + m[1].length + ",}\\s*$");
-      const lang = m[2].trim().split(/\s+/)[0];
+      const [, indent, fence, info] = m;
+      const close = new RegExp(`^\\s{0,${indent.length + 3}}${fence[0]}{${fence.length},}\\s*$`);
+      const lang = info.trim().split(/\s+/)[0];
       const body = [];
       i++;
       while (i < lines.length && !close.test(lines[i])) body.push(lines[i++]);
@@ -391,7 +425,7 @@ function tokenizeMarkdown(md) {
     }
 
     m = line.match(RE_ATX);
-    if (m) { tokens.push({ type: "heading", level: m[1].length, text: m[2] }); i++; continue; }
+    if (m) { tokens.push({ type: "heading", level: m[1].length, text: m[2] || "" }); i++; continue; }
 
     if (RE_HR.test(line)) { tokens.push({ type: "hr" }); i++; continue; }
 
@@ -402,6 +436,7 @@ function tokenizeMarkdown(md) {
       while (i < lines.length && lines[i].trim() && /^\s+\S/.test(lines[i])) i++;
       continue;
     }
+    if (RE_LINK_DEF.test(line)) { i++; continue; }
 
     if (RE_QUOTE.test(line)) {
       const buf = [];
@@ -413,7 +448,7 @@ function tokenizeMarkdown(md) {
       continue;
     }
 
-    if (line.includes("|") && i + 1 < lines.length && RE_TABLE_SEP.test(lines[i + 1])) {
+    if (isTableStart(lines, i)) {
       const headers = splitRow(line);
       i += 2;
       const rows = [];
@@ -425,11 +460,14 @@ function tokenizeMarkdown(md) {
     if (RE_ULI.test(line) || RE_OLI.test(line)) {
       const ordered = RE_OLI.test(line);
       const RE_ITEM = ordered ? RE_OLI : RE_ULI;   // a list ends where its marker style changes
+      // Kept, because a nested list or a second paragraph inside an item ends
+      // this list, and what follows has to carry on from 2 rather than from 1.
+      const start = ordered ? +line.match(RE_OLI).groups.num : 1;
       const items = [];
       while (i < lines.length) {
         const im = lines[i].match(RE_ITEM);
         if (im) {
-          items.push(im[2]);
+          items.push(im.groups.item.replace(/^\[[ xX]\]\s+/, "")); // without a task list's checkbox
           i++;
           // lazy continuation: indented text that starts no new item or block
           while (i < lines.length && lines[i].trim() && /^\s+\S/.test(lines[i]) && !isBlockStart(lines[i])) {
@@ -440,21 +478,24 @@ function tokenizeMarkdown(md) {
           i++; // blank line inside a loose list
         } else break;
       }
-      tokens.push({ type: "list", ordered, items });
+      tokens.push({ type: "list", ordered, start, items });
       continue;
     }
 
     const buf = [];
-    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) buf.push(lines[i++]);
-    if (buf.length && i < lines.length) {
+    do buf.push(lines[i++]); while (i < lines.length && lines[i].trim() && !endsParagraph(lines, i));
+    if (i < lines.length) {
       if (RE_SETEXT_H1.test(lines[i])) { tokens.push({ type: "heading", level: 1, text: buf.join(" ") }); i++; continue; }
       if (RE_SETEXT_H2.test(lines[i])) { tokens.push({ type: "heading", level: 2, text: buf.join(" ") }); i++; continue; }
     }
-    if (buf.length) tokens.push({ type: "paragraph", text: buf.join(" ") });
-    else i++;
+    tokens.push({ type: "paragraph", text: buf.join(" ") });
   }
   return tokens;
 }
+
+// The target may hold brackets of its own: …/wiki/Kokoro_(disambiguation)
+const RE_INLINE_IMAGE = /!\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g;
+const RE_INLINE_LINK  = /\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)/g;
 
 function inlineToSpeech(s, opts = {}) {
   if (!s) return "";
@@ -466,9 +507,9 @@ function inlineToSpeech(s, opts = {}) {
   s = s.replace(/(`+)([^`]|[^`][\s\S]*?)\1/g, (_, __, code) => park(code.trim()));
   s = s.replace(/\\([\\`*_{}\[\]()#+\-.!>|~])/g, (_, ch) => park(ch));
 
-  s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");     // images -> alt text
+  s = s.replace(RE_INLINE_IMAGE, "$1");               // images -> alt text
   s = s.replace(/!\[([^\]]*)\]\[[^\]]*\]/g, "$1");
-  s = s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");      // links -> label, URL dropped
+  s = s.replace(RE_INLINE_LINK, "$1");                // links -> label, URL dropped
   s = s.replace(/\[([^\]]*)\]\[[^\]]*\]/g, "$1");
   s = s.replace(/\[\^[^\]]*\]/g, "");                 // footnote references
   s = s.replace(/<https?:\/\/[^>]*>/gi, "");          // autolinks
@@ -483,9 +524,12 @@ function inlineToSpeech(s, opts = {}) {
   s = s.replace(/<\/?(?:span|div|p|a|b|i|u|em|strong|br|img|font|sup|sub|small|section|figure|iframe|script|style)\b(?:\s+[\w-]+(?:=(?:"[^"]*"?|'[^']*'?|[^\s>]*))?)*\s*\/?/gi, "");
   s = s.replace(/\(\s*\)|\[\s*\]/g, "");
 
-  s = s.replace(/\*\*\*([^*]+)\*\*\*/g, "$1");
-  s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
-  s = s.replace(/\*([^*]+)\*/g, "$1");
+  // Innermost first, so nested emphasis unwraps completely. The markers have to
+  // hug the text, which is what tells emphasis from "2 * 3 * 4".
+  for (let before = null; before !== s;) {
+    before = s;
+    s = s.replace(/(\*{1,3})(?=[^\s*])([^*]*[^\s*])\1/g, "$2");
+  }
   s = s.replace(/~~([^~]+)~~/g, "$1");
   // Underscore emphasis only where the markers stand outside a word, so
   // identifiers such as af_heart survive intact.
@@ -500,7 +544,10 @@ function inlineToSpeech(s, opts = {}) {
 }
 
 // Kokoro's splitter breaks on sentence boundaries, so give every block one.
-function endSentence(s) { return /[.!?]["')\]’”»]?$/.test(s) ? s : s + "."; }
+// "as follows:" becomes "as follows.", not "as follows:.".
+function endSentence(s) {
+  return /[.!?]["'\u2019\u201d\u00bb)\]]*$/.test(s) ? s : s.replace(/[\s:;,]+$/, "") + ".";
+}
 
 // Kokoro's context is 510 phoneme tokens, and TextSplitterStream only breaks on
 // sentence boundaries. A run carrying no terminal punctuation therefore reaches
@@ -510,20 +557,30 @@ function endSentence(s) { return /[.!?]["')\]’”»]?$/.test(s) ? s : s + ".";
 // when feeding the model, not in the preview, which shows the readable text.
 const MAX_RUN = 300; // characters; conservative, since symbols phonemize long
 
+// A period between two digits (2.5 million, Section 1.1, 3.10.2) is part of
+// the number, not the end of a sentence. Cutting there and rejoining with a
+// space made "2. 5 million", which the splitter then treated as two sentences.
+const SENTENCE_UNIT = /(?:[^.!?]|(?<=\d)\.(?=\d))*(?:[.!?]+\s*|$)/g;
+
+// Text is returned untouched unless a run is actually too long: only those get
+// cut, and only between words.
 function capLongRuns(text, max = MAX_RUN) {
-  const out = [];
-  for (const unit of text.match(/[^.!?]+[.!?]*\s*/g) || [text]) {
-    let rest = unit.trim();
-    if (!rest) continue;
+  let out = "";
+  for (const unit of text.match(SENTENCE_UNIT) || [text]) {
+    const body = unit.trimEnd();
+    if (body.length <= max) { out += unit; continue; }
+    const tail = unit.slice(body.length);
+    let rest = body, pieces = [];
     while (rest.length > max) {
       let cut = rest.lastIndexOf(" ", max);
       if (cut <= 0) cut = max;          // a single unbroken token: cut it anyway
-      out.push(endSentence(rest.slice(0, cut).trim()));
+      pieces.push(endSentence(rest.slice(0, cut).trim()));
       rest = rest.slice(cut).trim();
     }
-    if (rest) out.push(rest);
+    if (rest) pieces.push(rest);
+    out += pieces.join(" ") + tail;
   }
-  return out.join(" ");
+  return out;
 }
 
 function tokensToSpeech(tokens, opts = {}) {
@@ -540,7 +597,7 @@ function tokensToSpeech(tokens, opts = {}) {
       const parts = t.items.map((item, idx) => {
         const s = inlineToSpeech(item, opts);
         if (!s) return "";
-        return t.ordered && opts.numberLists ? `${idx + 1}. ${endSentence(s)}` : endSentence(s);
+        return t.ordered && opts.numberLists ? `${(t.start ?? 1) + idx}. ${endSentence(s)}` : endSentence(s);
       }).filter(Boolean);
       if (parts.length) out.push(parts.join(" "));
     } else if (t.type === "table") {
@@ -641,7 +698,7 @@ function splitLongSections(sections, maxWords) {
     const atoms = []; // { text, endsParagraph }: the separator to its right
     for (const block of s.text.split("\n\n")) {
       if (wordCount(block) <= maxWords) { atoms.push({ text: block, endsParagraph: true }); continue; }
-      const sentences = (block.match(/[^.!?]+[.!?]*\s*/g) || [block]).map(x => x.trim()).filter(Boolean);
+      const sentences = (block.match(SENTENCE_UNIT) || [block]).map(x => x.trim()).filter(Boolean);
       sentences.forEach((text, i) => atoms.push({ text, endsParagraph: i === sentences.length - 1 }));
     }
 
@@ -660,7 +717,8 @@ function splitLongSections(sections, maxWords) {
       const text = atomsInPart
         .map((a, j) => a.text + (j < atomsInPart.length - 1 ? (a.endsParagraph ? "\n\n" : " ") : ""))
         .join("");
-      out.push({ ...s, text, title: s.title ? `${s.title} (${i + 1}/${parts.length})` : s.title });
+      out.push({ ...s, text, title: s.title ? `${s.title} (${i + 1}/${parts.length})` : s.title,
+        piece: { index: i, chapterTitle: s.title } });
     });
   }
   return out;
@@ -675,12 +733,24 @@ function sectionsWithText(tokens, level, opts) {
   return splitLongSections(mergeShortSections(sections), opts?.maxChunkWords);
 }
 
+// Undoes splitLongSections for everything but the synthesis itself: the pieces
+// are how a long chapter is generated, not how it should be saved.
+function groupChapters(sections) {
+  const chapters = [];
+  for (const s of sections) {
+    if (s.piece?.index > 0) chapters[chapters.length - 1].pieces.push(s.text);
+    else chapters.push({ title: s.piece ? s.piece.chapterTitle : s.title, pieces: [s.text] });
+  }
+  return chapters;
+}
+
 function mdToSpeech(md, opts = {}) {
   return tokensToSpeech(tokenizeMarkdown(stripFrontMatter(md).body), opts);
 }
 
 function slugify(s, fallback) {
-  const out = (s || "").toLowerCase()
+  const out = (s || "").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase() // é -> e, not a gap
+    .replace(/['\u2019]/g, "") // keeper's -> keepers
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60);
@@ -1868,107 +1938,109 @@ async function pdfToMarkdown(bytes, onProgress, onNote) {
  * source format.
  * ------------------------------------------------------------------ */
 
-const HTML_BLOCK_TAGS = new Set([
-  "p", "div", "section", "article", "header", "footer", "figure", "figcaption",
-  "blockquote", "ul", "ol", "li", "table", "tr", "pre", "hr",
+const HTML_BLOCK_TAGS = [
+  "p", "div", "section", "article", "main", "aside", "header", "footer", "figure", "figcaption",
+  "blockquote", "ul", "ol", "li", "dl", "dt", "dd", "table", "tr", "td", "th", "pre", "hr",
   "h1", "h2", "h3", "h4", "h5", "h6",
-]);
+];
+const HTML_BLOCK_SELECTOR = HTML_BLOCK_TAGS.join(",");
+const HTML_SKIP_TAGS = new Set(["script", "style", "nav", "head", "template"]);
 
-function escapeMdText(s) { return s.replace(/[\\`*_[\]]/g, "\\$&"); }
+// Backslash what Markdown would read as markup, and keep a literal "<b>" in the
+// book's own words from being taken for a tag further down the pipeline.
+function escapeMdText(s) { return s.replace(/[\\`*_[\]]/g, "\\$&").replace(/<(?=[A-Za-z/!])/g, "&lt;"); }
 function collapseSpace(s) { return s.replace(/[ \t\r\n\f]+/g, " "); }
+function oneLine(s) { return s.replace(/\s+/g, " ").trim(); }
+const tagOf = el => el.tagName.toLowerCase();
 
-// Inline content of a node (text, emphasis, links, images, code) rendered as
-// a single line of Markdown suitable for a paragraph/heading/list item.
-function inlineMarkdown(node) {
-  let out = "";
-  for (const child of node.childNodes) {
-    if (child.nodeType === 3) { out += escapeMdText(collapseSpace(child.textContent)); continue; }
-    if (child.nodeType !== 1) continue;
-    const tag = child.tagName.toLowerCase();
-    if (tag === "br") { out += "\n"; continue; }
-    if (tag === "img") { out += `![${child.getAttribute("alt") || ""}](#)`; continue; }
-    if (tag === "code") { out += "`" + child.textContent.replace(/`/g, "") + "`"; continue; }
-    if (tag === "a") { const inner = inlineMarkdown(child).trim(); out += inner ? `[${inner}](#)` : ""; continue; }
-    if (tag === "strong" || tag === "b") { out += `**${inlineMarkdown(child)}**`; continue; }
-    if (tag === "em" || tag === "i") { out += `*${inlineMarkdown(child)}*`; continue; }
-    if (tag === "sup" || tag === "sub") { out += inlineMarkdown(child); continue; }
-    if (HTML_BLOCK_TAGS.has(tag)) continue; // handled at the block level, not inline
-    out += inlineMarkdown(child);
-  }
-  return out;
+// Emphasis markers only work tight against the text, so any space just inside
+// the element moves outside them, and an empty element produces nothing.
+function emphasize(mark, inner) {
+  const text = inner.trim();
+  if (!text) return inner && " ";
+  const at = inner.indexOf(text);
+  return inner.slice(0, at) + mark + text + mark + inner.slice(at + text.length);
+}
+
+// One node as inline Markdown (text, emphasis, links, images, code). A block
+// inside it — the <p> most books put in every <li> and <td> — contributes its
+// text. listMarkdown skips nested lists, since it gives each its own lines.
+function inlineNode(node, skipLists) {
+  if (node.nodeType === 3) return escapeMdText(collapseSpace(node.textContent));
+  if (node.nodeType !== 1) return "";
+  const tag = tagOf(node);
+  if (HTML_SKIP_TAGS.has(tag) || tag === "pre") return "";
+  if (skipLists && (tag === "ul" || tag === "ol")) return "";
+  if (tag === "br") return "\n";
+  if (tag === "img") { const alt = oneLine(node.getAttribute("alt") || ""); return alt && `![${escapeMdText(alt)}](#)`; }
+  if (tag === "code") { const code = node.textContent.replace(/`/g, ""); return code.trim() && "`" + code + "`"; }
+  const inner = inlineMarkdown(node, skipLists);
+  if (tag === "a") return inner.trim() && `[${inner.trim()}](#)`;
+  if (tag === "strong" || tag === "b") return emphasize("**", inner);
+  if (tag === "em" || tag === "i") return emphasize("*", inner);
+  return HTML_BLOCK_TAGS.includes(tag) ? ` ${inner} ` : inner;
+}
+function inlineMarkdown(node, skipLists = false) {
+  return [...node.childNodes].map(child => inlineNode(child, skipLists)).join("");
 }
 
 function headingLevel(tag) { const m = /^h([1-6])$/.exec(tag); return m ? +m[1] : 0; }
 
-// Walks block-level content and emits Markdown blocks, blank-line separated.
+// A list as Markdown lines, nested lists indented under the item they are in.
+function listMarkdown(list, depth = 0) {
+  const ordered = tagOf(list) === "ol";
+  let n = parseInt(list.getAttribute("start"), 10) || 1;
+  const lines = [];
+  for (const li of list.children) {
+    const nested = ["ul", "ol"].includes(tagOf(li)) ? [li] // directly inside the list: invalid, but it happens
+      : [...li.querySelectorAll("ul, ol")].filter(l => l.parentElement.closest("ul, ol") === list);
+    const text = nested[0] === li ? "" : oneLine(inlineMarkdown(li, true));
+    if (text) lines.push("  ".repeat(depth) + (ordered ? `${n++}. ` : "- ") + text);
+    for (const l of nested) lines.push(...listMarkdown(l, depth + 1));
+  }
+  return lines;
+}
+
+function tableMarkdown(table) {
+  const [header, ...body] = [...table.querySelectorAll("tr")].map(tr =>
+    [...tr.children].map(c => oneLine(inlineMarkdown(c)).replace(/\|/g, "/")));
+  if (!header) return "";
+  const row = cells => "| " + cells.join(" | ") + " |";
+  return [row(header), row(header.map(() => "---")), ...body.map(row)].join("\n");
+}
+
+// Walks block-level content and emits Markdown blocks. Loose text and inline
+// elements standing between blocks are gathered into paragraphs of their own.
 function blockMarkdown(node, out) {
+  let loose = "";
+  const push = text => { if (text.trim()) out.push(text.trim()); };
+  const flush = () => { push(loose); loose = ""; };
+
   for (const child of node.childNodes) {
-    if (child.nodeType !== 1) continue;
-    const tag = child.tagName.toLowerCase();
-    if (tag === "script" || tag === "style" || tag === "nav") continue;
+    const tag = child.nodeType === 1 ? tagOf(child) : "";
+    if (HTML_SKIP_TAGS.has(tag)) continue;
+    const isBlock = tag && (HTML_BLOCK_TAGS.includes(tag) || child.querySelector(HTML_BLOCK_SELECTOR));
+    if (!isBlock) { loose += inlineNode(child); continue; }
+    flush();
 
-    // An EPUB cover/title page is often just an <img>; give it a heading-free
-    // paragraph so mergeShortSections can fold it into whatever follows,
-    // exactly as it already does for a PDF title page.
-    if (tag === "img" && node === child.parentNode) {
-      const alt = child.getAttribute("alt");
-      if (alt) out.push(escapeMdText(collapseSpace(alt)));
-      continue;
-    }
-
-    const lvl = headingLevel(tag);
-    if (lvl) { const text = inlineMarkdown(child).trim(); if (text) out.push("#".repeat(lvl) + " " + text); continue; }
-    if (tag === "hr") { out.push("---"); continue; }
-
-    if (tag === "blockquote") {
+    if (headingLevel(tag)) {
+      const text = oneLine(inlineMarkdown(child));
+      if (text) out.push("#".repeat(headingLevel(tag)) + " " + text);
+    } else if (tag === "hr") out.push("---");
+    else if (tag === "blockquote") {
       const inner = [];
       blockMarkdown(child, inner);
-      out.push(inner.join("\n\n").split("\n").map(l => "> " + l).join("\n"));
-      continue;
-    }
-
-    if (tag === "pre") {
-      const code = child.querySelector ? child.querySelector("code") : null;
-      out.push("```\n" + (code || child).textContent.replace(/\n+$/, "") + "\n```");
-      continue;
-    }
-
-    if (tag === "ul" || tag === "ol") {
-      const ordered = tag === "ol";
-      const items = [...child.children].filter(li => li.tagName.toLowerCase() === "li");
-      const lines = items
-        .map((li, i) => (ordered ? `${i + 1}. ` : "- ") + inlineMarkdown(li).trim())
-        .filter(l => l.replace(/^[-\d.]+\s*/, "").trim());
-      if (lines.length) out.push(lines.join("\n"));
-      continue;
-    }
-
-    if (tag === "table") {
-      const rows = [...child.querySelectorAll("tr")].map(tr =>
-        [...tr.children].map(c => inlineMarkdown(c).trim().replace(/\|/g, "/"))
-      );
-      if (rows.length) {
-        const [header, ...body] = rows;
-        out.push([
-          "| " + header.join(" | ") + " |",
-          "| " + header.map(() => "---").join(" | ") + " |",
-          ...body.map(r => "| " + r.join(" | ") + " |"),
-        ].join("\n"));
-      }
-      continue;
-    }
-
-    if (tag === "figure") { blockMarkdown(child, out); continue; }
-    if (tag === "figcaption") { const text = inlineMarkdown(child).trim(); if (text) out.push(text); continue; }
-    if (tag === "p" || tag === "li") { const text = inlineMarkdown(child).trim(); if (text) out.push(text); continue; }
-
-    // A generic container: recurse if it holds any block-level child, else
-    // treat its own inline content as a paragraph so bare text is not lost.
-    const hasBlockChild = [...child.children].some(c => HTML_BLOCK_TAGS.has(c.tagName.toLowerCase()));
-    if (hasBlockChild) { blockMarkdown(child, out); continue; }
-    const text = inlineMarkdown(child).trim();
-    if (text) out.push(text);
+      if (inner.length) out.push(inner.join("\n\n").split("\n").map(l => "> " + l).join("\n"));
+    } else if (tag === "pre") {
+      const code = child.textContent.replace(/\n+$/, "");
+      const longest = Math.max(2, ...[...code.matchAll(/`+/g)].map(m => m[0].length));
+      const fence = "`".repeat(longest + 1);
+      if (code.trim()) out.push(`${fence}\n${code}\n${fence}`);
+    } else if (tag === "ul" || tag === "ol") push(listMarkdown(child).join("\n"));
+    else if (tag === "table") push(tableMarkdown(child));
+    else blockMarkdown(child, out); // a paragraph or a container
   }
+  flush();
 }
 
 function htmlDocToMarkdown(doc) {
@@ -1995,58 +2067,61 @@ function parseStrictXml(text) {
 // Content documents (and nav.xhtml) are nominally XHTML, but plenty of real
 // EPUBs carry raw HTML named entities (&nbsp;, &hellip;, ...) that are not
 // legal bare XML and make strict parsing throw. text/html is far more
-// forgiving and handles those entities natively.
+// forgiving and handles those entities natively. What it doesn't know is XML's
+// self-closing form: to it "<title/>" is a title that never ends, and the whole
+// chapter vanishes into it. So those are spelled out first.
+const HTML_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
 function parseLenientXhtml(text) {
-  return new DOMParser().parseFromString(text, "text/html");
+  const html = text.replace(/<([a-z][\w:-]*)((?:\s[^<>]*)?)\/>/gi,
+    (m, tag, attrs) => (HTML_VOID_TAGS.has(tag.toLowerCase()) ? m : `<${tag}${attrs}></${tag}>`));
+  return new DOMParser().parseFromString(html, "text/html");
 }
 
-function textOfTag(doc, tag) { const el = doc.getElementsByTagName(tag)[0]; return el ? el.textContent.trim() : ""; }
+// By local name, since a package file may write its elements as <opf:item>.
+function xmlTags(node, name) { return [...node.getElementsByTagNameNS("*", name)]; }
 
 function findEpubRootfile(files) {
   const containerBytes = files["META-INF/container.xml"];
   if (!containerBytes) throw new Error("Not a valid EPUB: missing META-INF/container.xml.");
   const doc = parseStrictXml(new TextDecoder().decode(containerBytes));
-  const path = doc.getElementsByTagName("rootfile")[0]?.getAttribute("full-path");
+  const path = xmlTags(doc, "rootfile")[0]?.getAttribute("full-path");
   if (!path) throw new Error("Not a valid EPUB: container.xml names no rootfile.");
   return path;
 }
 
 function parseEpubManifestAndSpine(opfDoc) {
-  const manifest = new Map();
-  for (const item of opfDoc.getElementsByTagName("item")) {
-    manifest.set(item.getAttribute("id"), {
-      href: item.getAttribute("href"),
-      mediaType: item.getAttribute("media-type") || "",
-    });
-  }
-  const spine = [...opfDoc.getElementsByTagName("itemref")]
+  const items = xmlTags(opfDoc, "item");
+  const manifest = new Map(items.map(item => [item.getAttribute("id"), {
+    href: item.getAttribute("href"),
+    mediaType: item.getAttribute("media-type") || "",
+  }]));
+  const spine = xmlTags(opfDoc, "itemref")
     .filter(el => el.getAttribute("linear") !== "no")
     .map(el => el.getAttribute("idref"))
     .filter(id => manifest.has(id));
-  const tocId = opfDoc.getElementsByTagName("spine")[0]?.getAttribute("toc") || "";
-  const navItem = [...opfDoc.getElementsByTagName("item")]
-    .find(el => (el.getAttribute("properties") || "").split(/\s+/).includes("nav"));
+  const tocId = xmlTags(opfDoc, "spine")[0]?.getAttribute("toc") || "";
+  const navItem = items.find(el => (el.getAttribute("properties") || "").split(/\s+/).includes("nav"));
   return { manifest, spine, tocId, navHref: navItem?.getAttribute("href") };
 }
 
 // Reads a nav.xhtml (EPUB3) or toc.ncx (EPUB2) into { resolvedPath: title }.
 function readEpubToc(files, opfDir, { navHref, tocId, manifest }) {
   const titles = new Map();
-  const record = (path, title) => { if (path && title && !titles.has(path)) titles.set(path, title); };
+  const record = (dir, href, title) => {
+    if (!href || !title) return;
+    const path = resolveEpubPath(dir, stripFragment(href));
+    if (!titles.has(path)) titles.set(path, title);
+  };
 
   if (navHref) {
     const navPath = resolveEpubPath(opfDir, navHref);
     const bytes = files[navPath];
     if (bytes) {
       const doc = parseLenientXhtml(new TextDecoder().decode(bytes));
-      const navDir = epubDirOf(navPath);
       const navs = [...doc.getElementsByTagName("nav")];
       const toc = navs.find(n => (n.getAttribute("epub:type") || "").includes("toc")) || navs[0];
-      if (toc) {
-        for (const a of toc.getElementsByTagName("a")) {
-          const href = a.getAttribute("href");
-          if (href) record(resolveEpubPath(navDir, stripFragment(href)), a.textContent.trim());
-        }
+      for (const a of toc ? toc.getElementsByTagName("a") : []) {
+        record(epubDirOf(navPath), a.getAttribute("href"), oneLine(a.textContent));
       }
     }
   }
@@ -2057,11 +2132,9 @@ function readEpubToc(files, opfDir, { navHref, tocId, manifest }) {
     const bytes = files[ncxPath];
     if (bytes) {
       const doc = parseStrictXml(new TextDecoder().decode(bytes));
-      const ncxDir = epubDirOf(ncxPath);
-      for (const np of doc.getElementsByTagName("navPoint")) {
-        const label = np.getElementsByTagName("text")[0]?.textContent.trim();
-        const src = np.getElementsByTagName("content")[0]?.getAttribute("src");
-        if (src) record(resolveEpubPath(ncxDir, stripFragment(src)), label);
+      for (const np of xmlTags(doc, "navPoint")) {
+        record(epubDirOf(ncxPath), xmlTags(np, "content")[0]?.getAttribute("src"),
+          oneLine(xmlTags(np, "text")[0]?.textContent || ""));
       }
     }
   }
@@ -2076,7 +2149,7 @@ function epubFilesToMarkdown(files) {
   const opfDoc = parseStrictXml(new TextDecoder().decode(opfBytes));
   const opfDir = epubDirOf(opfPath);
 
-  const bookTitle = textOfTag(opfDoc, "dc:title") || textOfTag(opfDoc, "title");
+  const bookTitle = oneLine(xmlTags(opfDoc, "title")[0]?.textContent || "");
   const { manifest, spine, tocId, navHref } = parseEpubManifestAndSpine(opfDoc);
   if (!spine.length) throw new Error("This EPUB's spine lists no readable chapters.");
 
@@ -2131,13 +2204,19 @@ function toPcm16(float32) {
   return pcm;
 }
 
-function encodeWav(float32, sampleRate = SAMPLE_RATE) {
-  const pcm = toPcm16(float32);
-  const buf = new ArrayBuffer(44 + pcm.length * 2);
-  const view = new DataView(buf);
+// Every encoder takes Float32 samples, 16-bit PCM, or a list of either to run
+// together, so a whole book never has to be copied into one array first.
+function pcmChunks(audio) {
+  return (Array.isArray(audio) ? audio : [audio]).map(a => (a instanceof Int16Array ? a : toPcm16(a)));
+}
+
+function encodeWav(audio, sampleRate = SAMPLE_RATE) {
+  const chunks = pcmChunks(audio);
+  const dataBytes = chunks.reduce((n, c) => n + c.length * 2, 0);
+  const view = new DataView(new ArrayBuffer(44));
   const str = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
   str(0, "RIFF");
-  view.setUint32(4, 36 + pcm.length * 2, true);
+  view.setUint32(4, 36 + dataBytes, true);
   str(8, "WAVE");
   str(12, "fmt ");
   view.setUint32(16, 16, true);              // fmt chunk size
@@ -2148,13 +2227,25 @@ function encodeWav(float32, sampleRate = SAMPLE_RATE) {
   view.setUint16(32, 2, true);               // block align
   view.setUint16(34, 16, true);              // bits per sample
   str(36, "data");
-  view.setUint32(40, pcm.length * 2, true);
-  new Int16Array(buf, 44).set(pcm);
-  return new Blob([buf], { type: "audio/wav" });
+  view.setUint32(40, dataBytes, true);
+  return new Blob([view, ...chunks], { type: "audio/wav" });
 }
 
+// Lets the page draw and handle clicks in the middle of long work. A message
+// rather than a timer, because browsers slow timers right down in a background
+// tab, which is exactly where a long run spends its time.
+function yieldToPage() {
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+    channel.port2.postMessage(0);
+  });
+}
+
+// Encoding takes seconds per minute of audio, and a WebGPU run does it on the
+// page itself, so it stops for breath regularly. isCancelled cuts it short.
 let lamePromise = null;
-async function encodeMp3(float32, sampleRate = SAMPLE_RATE, kbps = 128) {
+async function encodeMp3(audio, sampleRate = SAMPLE_RATE, kbps = 128, isCancelled = () => false) {
   lamePromise ||= importAsset(LAMEJS_URL);
   let lame;
   try {
@@ -2170,15 +2261,20 @@ async function encodeMp3(float32, sampleRate = SAMPLE_RATE, kbps = 128) {
   if (!Mp3Encoder) throw new Error("lamejs loaded but exposed no Mp3Encoder.");
 
   const enc = new Mp3Encoder(1, sampleRate, kbps);
-  const pcm = toPcm16(float32);
   const parts = [];
+  const keep = bytes => { if (bytes.length) parts.push(new Uint8Array(bytes)); };
   const BLOCK = 1152; // one MPEG frame
-  for (let i = 0; i < pcm.length; i += BLOCK) {
-    const chunk = enc.encodeBuffer(pcm.subarray(i, Math.min(i + BLOCK, pcm.length)));
-    if (chunk.length) parts.push(new Uint8Array(chunk));
+  let lastYield = performance.now();
+  for (const pcm of pcmChunks(audio)) {
+    for (let i = 0; i < pcm.length; i += BLOCK) {
+      keep(enc.encodeBuffer(pcm.subarray(i, i + BLOCK)));
+      if (performance.now() - lastYield < 30) continue;
+      await yieldToPage();
+      if (isCancelled()) return new Blob(parts, { type: "audio/mpeg" });
+      lastYield = performance.now();
+    }
   }
-  const tail = enc.flush();
-  if (tail.length) parts.push(new Uint8Array(tail));
+  keep(enc.flush());
   return new Blob(parts, { type: "audio/mpeg" });
 }
 
@@ -2198,8 +2294,8 @@ function concatFloat32(chunks) {
  * ships here — plus a tx3g text track carrying chapter titles, tied to the
  * audio track with a tref/chap box the way ffmpeg's own mov muxer wires up
  * chapters. That trades file size (no compression) for chapter markers and
- * a single file, rather than a folder of MP3s. Pure function: PCM bytes and
- * a chapter list in, an MP4 byte array out; no DOM, no network.
+ * a single file, rather than a folder of MP3s. Pure function: PCM and a
+ * chapter list in, the pieces of an MP4 file out; no DOM, no network.
  * ------------------------------------------------------------------ */
 
 function beU32(n) { return new Uint8Array([(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]); }
@@ -2259,9 +2355,11 @@ function patchU32(placeholder, value) {
 
 const MP4_MOVIE_TIMESCALE = 1000;
 
-// pcmBytes: 16-bit little-endian mono PCM (same bytes encodeWav would write
-// after its header). chapters: [{title, startSample}], ascending, first at 0.
-function buildM4bBytes({ pcmBytes, sampleCount, sampleRate, chapters, title }) {
+// pcm: a list of Int16Arrays, mono, run together. chapters: [{title,
+// startSample}], ascending, first at 0. Returns the file as a list of parts
+// for a Blob, so that the audio itself is never copied.
+function buildM4bParts({ pcm, sampleRate, chapters, title }) {
+  const sampleCount = pcm.reduce((n, c) => n + c.length, 0);
   if (!chapters || !chapters.length) chapters = [{ title: title || "Audiobook", startSample: 0 }];
   const movieDuration = Math.round((sampleCount / sampleRate) * MP4_MOVIE_TIMESCALE);
 
@@ -2270,17 +2368,39 @@ function buildM4bBytes({ pcmBytes, sampleCount, sampleRate, chapters, title }) {
     const text = enc.encode(c.title || "");
     return concatBytes([beU16(text.length), text]);
   });
-  const chapterBytesTotal = concatBytes(chapterSamples);
+  const chapterBytes = concatBytes(chapterSamples);
   const chapterDurations = chapters.map((c, i) =>
     (i + 1 < chapters.length ? chapters[i + 1].startSample : sampleCount) - c.startSample
   );
+
+  // The boxes both tracks share. Each opens with a u32 of version and flags.
+  const tkhd = (w, trackId, volume) => w.box("tkhd", b => {
+    b.u32(0x00000007);              // enabled, in movie, in preview
+    b.zeros(8);                     // creation and modification time
+    b.u32(trackId); b.u32(0);
+    b.u32(movieDuration);
+    b.zeros(8);
+    b.u16(0); b.u16(0);             // layer, alternate group
+    b.u16(volume); b.u16(0);
+    b.matrix();
+    b.u32(0); b.u32(0);             // width, height
+  });
+  const mdhd = w => w.box("mdhd", b => {
+    b.u32(0); b.zeros(8); b.u32(sampleRate); b.u32(sampleCount); b.u16(LANG_UND); b.u16(0);
+  });
+  const hdlr = (w, type, name) => w.box("hdlr", b => {
+    b.u32(0); b.u32(0); b.ascii(type); b.zeros(12); b.ascii(name + "\0");
+  });
+  const dinf = w => w.box("dinf", d => { d.box("dref", b => { b.u32(0); b.u32(1); b.box("url ", u => u.u32(1)); }); });
+  // All of a track's samples sit in one chunk.
+  const stsc = (w, samples) => w.box("stsc", b => { b.u32(0); b.u32(1); b.u32(1); b.u32(samples); b.u32(1); });
+  const stco = w => { let field; w.box("stco", b => { b.u32(0); b.u32(1); field = b.u32(0); }); return field; };
 
   const ftypW = makeMp4Writer();
   ftypW.box("ftyp", b => {
     b.ascii("M4B "); b.u32(0);
     for (const brand of ["M4B ", "mp42", "isom"]) b.ascii(brand);
   });
-  const ftypBytes = ftypW.finish();
 
   let audioOffsetField = null, chapterOffsetField = null;
   const moovW = makeMp4Writer();
@@ -2300,24 +2420,13 @@ function buildM4bBytes({ pcmBytes, sampleCount, sampleRate, chapters, title }) {
 
     // ---- audio track (track_ID 1) ----
     m.box("trak", t => {
-      t.box("tkhd", b => {
-        b.u32(0x00000007);
-        b.zeros(8);
-        b.u32(1);
-        b.u32(0);
-        b.u32(movieDuration);
-        b.zeros(8);
-        b.u16(0); b.u16(0);
-        b.u16(0x0100); b.u16(0);
-        b.matrix();
-        b.u32(0); b.u32(0);
-      });
+      tkhd(t, 1, 0x0100);
       t.box("mdia", md => {
-        md.box("mdhd", b => { b.u32(0); b.zeros(8); b.u32(sampleRate); b.u32(sampleCount); b.u16(LANG_UND); b.u16(0); });
-        md.box("hdlr", b => { b.u32(0); b.u32(0); b.ascii("soun"); b.zeros(12); b.ascii("SoundHandler\0"); });
+        mdhd(md);
+        hdlr(md, "soun", "SoundHandler");
         md.box("minf", mi => {
           mi.box("smhd", b => { b.u32(0); b.u16(0); b.u16(0); });
-          mi.box("dinf", d => { d.box("dref", b => { b.u32(0); b.u32(1); b.box("url ", u => u.u32(1)); }); });
+          dinf(mi);
           mi.box("stbl", st => {
             st.box("stsd", b => {
               b.u32(0); b.u32(1);
@@ -2329,9 +2438,9 @@ function buildM4bBytes({ pcmBytes, sampleCount, sampleRate, chapters, title }) {
               });
             });
             st.box("stts", b => { b.u32(0); b.u32(1); b.u32(sampleCount); b.u32(1); });
-            st.box("stsc", b => { b.u32(0); b.u32(1); b.u32(1); b.u32(sampleCount); b.u32(1); });
+            stsc(st, sampleCount);
             st.box("stsz", b => { b.u32(0); b.u32(2); b.u32(sampleCount); }); // constant 2 bytes/sample
-            st.box("stco", b => { b.u32(0); b.u32(1); audioOffsetField = b.u32(0); });
+            audioOffsetField = stco(st);
           });
         });
       });
@@ -2340,24 +2449,13 @@ function buildM4bBytes({ pcmBytes, sampleCount, sampleRate, chapters, title }) {
 
     // ---- chapter track (track_ID 2), tx3g text samples ----
     m.box("trak", t => {
-      t.box("tkhd", b => {
-        b.u32(0x00000007);
-        b.zeros(8);
-        b.u32(2);
-        b.u32(0);
-        b.u32(movieDuration);
-        b.zeros(8);
-        b.u16(0); b.u16(0);
-        b.u16(0); b.u16(0);
-        b.matrix();
-        b.u32(0); b.u32(0);
-      });
+      tkhd(t, 2, 0);
       t.box("mdia", md => {
-        md.box("mdhd", b => { b.u32(0); b.zeros(8); b.u32(sampleRate); b.u32(sampleCount); b.u16(LANG_UND); b.u16(0); });
-        md.box("hdlr", b => { b.u32(0); b.u32(0); b.ascii("text"); b.zeros(12); b.ascii("ChapterHandler\0"); });
+        mdhd(md);
+        hdlr(md, "text", "ChapterHandler");
         md.box("minf", mi => {
-          mi.box("gmhd", g => { g.box("gmin", b => { b.u32(0); b.u16(0); b.u16(0); b.u16(0); b.u16(0); b.u16(0); b.u16(0); }); });
-          mi.box("dinf", d => { d.box("dref", b => { b.u32(0); b.u32(1); b.box("url ", u => u.u32(1)); }); });
+          mi.box("gmhd", g => { g.box("gmin", b => { b.u32(0); b.zeros(12); }); });
+          dinf(mi);
           mi.box("stbl", st => {
             st.box("stsd", b => {
               b.u32(0); b.u32(1);
@@ -2375,12 +2473,12 @@ function buildM4bBytes({ pcmBytes, sampleCount, sampleRate, chapters, title }) {
               b.u32(0); b.u32(chapters.length);
               for (const d of chapterDurations) { b.u32(1); b.u32(Math.max(1, d)); }
             });
-            st.box("stsc", b => { b.u32(0); b.u32(1); b.u32(1); b.u32(chapters.length); b.u32(1); });
+            stsc(st, chapters.length);
             st.box("stsz", b => {
               b.u32(0); b.u32(0); b.u32(chapterSamples.length);
               for (const s of chapterSamples) b.u32(s.length);
             });
-            st.box("stco", b => { b.u32(0); b.u32(1); chapterOffsetField = b.u32(0); });
+            chapterOffsetField = stco(st);
           });
         });
       });
@@ -2391,32 +2489,28 @@ function buildM4bBytes({ pcmBytes, sampleCount, sampleRate, chapters, title }) {
         u.box("meta", me => {
           me.u32(0);
           me.box("hdlr", b => { b.u32(0); b.u32(0); b.ascii("mdir"); b.zeros(12); b.u8(0); });
-          me.box("ilst", il => { il.box("©nam", nm => { nm.box("data", d => { d.u32(1); d.u32(0); d.ascii(title); }); }); });
+          me.box("ilst", il => { il.box("©nam", nm => { nm.box("data", d => { d.u32(1); d.u32(0); d.bytes(enc.encode(title)); }); }); });
         });
       });
     }
   });
 
-  const audioMdatOffset = ftypBytes.length + moovW.pos + 8;
-  const chapterMdatOffset = audioMdatOffset + pcmBytes.length + 8;
-  patchU32(audioOffsetField, audioMdatOffset);
-  patchU32(chapterOffsetField, chapterMdatOffset);
-  const moovBytes = moovW.finish();
+  const mdatHeader = bytes => concatBytes([beU32(bytes + 8), asciiBytes("mdat")]);
+  const audioBytes = sampleCount * 2;
+  const audioOffset = ftypW.pos + moovW.pos + 8;
+  patchU32(audioOffsetField, audioOffset);
+  patchU32(chapterOffsetField, audioOffset + audioBytes + 8);
 
-  const audioMdatW = makeMp4Writer();
-  audioMdatW.box("mdat", b => b.bytes(pcmBytes));
-  const chapterMdatW = makeMp4Writer();
-  chapterMdatW.box("mdat", b => b.bytes(chapterBytesTotal));
-
-  return concatBytes([ftypBytes, moovBytes, audioMdatW.finish(), chapterMdatW.finish()]);
+  return [
+    ftypW.finish(), moovW.finish(),
+    mdatHeader(audioBytes), ...pcm,
+    mdatHeader(chapterBytes.length), chapterBytes,
+  ];
 }
 
 // chapters: [{title, startSample}]. Always mono PCM at SAMPLE_RATE, matching encodeWav.
-function encodeM4b(float32, chapters, title, sampleRate = SAMPLE_RATE) {
-  const pcm = toPcm16(float32);
-  const pcmBytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-  const bytes = buildM4bBytes({ pcmBytes, sampleCount: pcm.length, sampleRate, chapters, title });
-  return new Blob([bytes], { type: "audio/mp4" });
+function encodeM4b(audio, chapters, title, sampleRate = SAMPLE_RATE) {
+  return new Blob(buildM4bParts({ pcm: pcmChunks(audio), sampleRate, chapters, title }), { type: "audio/mp4" });
 }
 
 /* ------------------------------------------------------------------ *
@@ -2457,6 +2551,10 @@ function dosDateTime(d = new Date()) {
 // like encodeWav, rather than over Blobs, so it is testable without a model
 // or a network — the caller reads each Blob to bytes first.
 function createZip(files) {
+  // Sizes and offsets are 32-bit here; past that the archive would be silently corrupt.
+  if (files.reduce((n, f) => n + f.data.length + 200, 0) > 0xffffffff) {
+    throw new Error("the files add up to more than 4 GB, which is more than a .zip can hold. Download them one by one instead.");
+  }
   const { time, date } = dosDateTime();
   const enc = new TextEncoder();
   const localParts = [];
@@ -2533,7 +2631,7 @@ const $ = id => document.getElementById(id);
 const els = {
   drop: $("drop"), file: $("file"), md: $("md"), stats: $("stats"), queue: $("queue"),
   voice: $("voice"), speed: $("speed"), format: $("format"), split: $("split"),
-  maxChunk: $("maxChunk"),
+  maxChunk: $("maxChunk"), maxFile: $("maxFile"),
   device: $("device"), dtype: $("dtype"), code: $("code"), tables: $("tables"),
   numberLists: $("numberLists"), preview: $("preview"),
   previewVoice: $("previewVoice"), previewAudio: $("previewAudio"),
@@ -2543,39 +2641,28 @@ const els = {
   cacheStatus: $("cacheStatus"), clearCache: $("clearCache"),
 };
 
-// Shown before the model loads; replaced by tts.list_voices() once it has.
-const VOICES = [
-  ["American English", [
-    ["af_heart", "Heart (F)"], ["af_bella", "Bella (F)"], ["af_nicole", "Nicole (F)"],
-    ["af_sarah", "Sarah (F)"], ["af_kore", "Kore (F)"], ["af_aoede", "Aoede (F)"],
-    ["af_nova", "Nova (F)"], ["af_sky", "Sky (F)"],
-    ["am_michael", "Michael (M)"], ["am_puck", "Puck (M)"], ["am_fenrir", "Fenrir (M)"],
-    ["am_adam", "Adam (M)"], ["am_echo", "Echo (M)"], ["am_onyx", "Onyx (M)"],
-  ]],
-  ["British English", [
-    ["bf_emma", "Emma (F)"], ["bf_isabella", "Isabella (F)"], ["bf_alice", "Alice (F)"],
-    ["bf_lily", "Lily (F)"], ["bm_george", "George (M)"], ["bm_fable", "Fable (M)"],
-    ["bm_daniel", "Daniel (M)"], ["bm_lewis", "Lewis (M)"],
-  ]],
-];
+// Every voice the pinned kokoro-js accepts; it refuses any other id. The model
+// itself has voices for more languages, but that package only does English.
+const VOICES = {
+  "American English": [
+    "af_heart", "af_bella", "af_nicole", "af_sarah", "af_kore", "af_aoede", "af_nova", "af_sky",
+    "af_alloy", "af_jessica", "af_river",
+    "am_michael", "am_puck", "am_fenrir", "am_adam", "am_echo", "am_onyx", "am_eric", "am_liam", "am_santa",
+  ],
+  "British English": [
+    "bf_emma", "bf_isabella", "bf_alice", "bf_lily", "bm_george", "bm_fable", "bm_daniel", "bm_lewis",
+  ],
+};
 
-function fillVoices(groups, selected = "af_heart") {
-  els.voice.innerHTML = "";
-  for (const [label, list] of groups) {
-    const og = document.createElement("optgroup");
-    og.label = label;
-    for (const [id, name] of list) {
-      const o = document.createElement("option");
-      o.value = id;
-      o.textContent = id === name ? id : `${name} — ${id}`;
-      og.appendChild(o);
-    }
-    els.voice.appendChild(og);
+for (const [label, ids] of Object.entries(VOICES)) {
+  const group = document.createElement("optgroup");
+  group.label = label;
+  for (const id of ids) { // "af_heart" -> "Heart (F) — af_heart"
+    const name = id[3].toUpperCase() + id.slice(4);
+    group.append(new Option(`${name} (${id[1].toUpperCase()}) — ${id}`, id));
   }
-  els.voice.value = selected;
-  if (!els.voice.value) els.voice.selectedIndex = 0;
+  els.voice.append(group);
 }
-fillVoices(VOICES);
 
 if (location.protocol === "file:") els.fileHint.classList.remove("hidden");
 
@@ -2584,21 +2671,22 @@ if (location.protocol === "file:") els.fileHint.classList.remove("hidden");
  * in a past run (results) are never persisted, only how to speak it. */
 
 const SETTINGS_KEY = "zab-settings";
-const SETTINGS_FIELDS = ["voice", "speed", "format", "split", "maxChunk", "device", "dtype", "code", "tables"];
+const SETTINGS_FIELDS = ["voice", "speed", "format", "split", "maxChunk", "maxFile", "device", "dtype", "code", "tables"];
 
-// A saved voice id may not be one of the curated defaults shown before the
-// model loads, so setting it immediately can silently fail (an absent
-// <option> just leaves the <select> unselected). Re-applied once the real
-// voice list arrives — see modelReady below — where it always exists.
-let pendingVoice = null;
+// A value the control doesn't accept (an option since removed, a hand-edited
+// entry) would leave it blank, so those keep the default instead.
+function restoreSetting(el, value) {
+  const fallback = el.value;
+  el.value = value;
+  if (el.value !== String(value)) el.value = fallback;
+}
 
 function loadSettings() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null"); } catch { saved = null; }
   if (!saved) return;
-  for (const f of SETTINGS_FIELDS) if (saved[f] != null) els[f].value = saved[f];
+  for (const f of SETTINGS_FIELDS) if (saved[f] != null) restoreSetting(els[f], saved[f]);
   if (typeof saved.numberLists === "boolean") els.numberLists.checked = saved.numberLists;
-  pendingVoice = saved.voice || null;
 }
 function saveSettings() {
   const out = { numberLists: els.numberLists.checked };
@@ -2624,16 +2712,41 @@ function fatal(msg) {
   els.fatal.classList.remove("hidden");
 }
 
+function clearFatal() { els.fatal.classList.add("hidden"); }
+
+// What the page is in the middle of. The buttons follow from this and from
+// nothing else, so that one job finishing can't re-enable them under another.
+const busy = { generating: false, previewing: false, reading: 0 }; // reading: files being converted
+function setBusy(what, value) {
+  busy[what] = value;
+  els.go.disabled = busy.generating || busy.previewing || busy.reading > 0;
+  els.previewVoice.disabled = busy.generating || busy.previewing;
+  els.previewVoice.textContent = busy.previewing ? "Loading…" : "▶ Preview";
+  els.cancel.classList.toggle("hidden", !busy.generating);
+}
+
+// Within the range the control offers, whatever was typed into it.
+function currentSpeed() {
+  return Math.min(+els.speed.max, Math.max(+els.speed.min, +els.speed.value || 1));
+}
+
+// How long one saved file may be; 0 = no limit.
+function maxFileSeconds() {
+  return Math.max(0, +els.maxFile.value || 0) * 3600;
+}
+
 function currentOpts() {
-  const maxChunkMinutes = +els.maxChunk.value || 0; // 0 = no limit
+  // A file can only be cut between pieces, so a piece may not be longer than
+  // one either. 0 = no limit, for both.
+  const limits = [+els.maxChunk.value || 0, maxFileSeconds() / 60].filter(minutes => minutes > 0);
   return {
     code: els.code.value,
     tables: els.tables.value,
     numberLists: els.numberLists.checked,
     // Minutes -> words depends on speed, same as the duration estimate below,
     // so a chunk actually comes out around the length the user asked for.
-    maxChunkWords: maxChunkMinutes > 0
-      ? Math.round(maxChunkMinutes * WORDS_PER_MINUTE * (+els.speed.value || 1))
+    maxChunkWords: limits.length
+      ? Math.max(1, Math.round(Math.min(...limits) * WORDS_PER_MINUTE * currentSpeed()))
       : 0,
   };
 }
@@ -2672,8 +2785,8 @@ function refresh() {
   if (!text) { els.stats.textContent = ""; return; }
 
   const words = wordCount(text);
-  const mins = words / WORDS_PER_MINUTE / (+els.speed.value || 1);
-  const parts = sectionsWithText(tokens, +els.split.value, opts).length;
+  const mins = words / WORDS_PER_MINUTE / currentSpeed();
+  const parts = groupChapters(sectionsWithText(tokens, +els.split.value, opts)).length;
   const bytes = estimateBytes(mins * 60, els.format.value);
   els.stats.textContent =
     `${words.toLocaleString()} words · ${text.length.toLocaleString()} characters · ` +
@@ -2681,9 +2794,19 @@ function refresh() {
     `· about ${fmtBytes(bytes)}`;
 }
 
+// Re-reading a whole book takes a tenth of a second or more, too long to do on
+// every keystroke. Small documents still update at once.
+let refreshTimer = 0;
+function onTextInput() {
+  if (activeQueueIndex != null) queue[activeQueueIndex].markdown = els.md.value;
+  clearTimeout(refreshTimer);
+  if (els.md.value.length < 100_000) refresh();
+  else refreshTimer = setTimeout(refresh, 250);
+}
+
 /* ---- file loading: Markdown, PDF, EPUB, and a multi-file queue ---- */
 
-const queue = []; // { id, name, title, markdown, status: 'converting'|'ready'|'error' }
+const queue = []; // { name, kind, title, markdown, status: 'converting'|'ready'|'error', note?, error? }
 let activeQueueIndex = null;
 let queueSeq = 0;
 
@@ -2704,7 +2827,8 @@ function renderQueue() {
     name.textContent = item.title || item.name;
     const status = document.createElement("span");
     status.className = "qstatus";
-    status.textContent = item.status === "converting" ? "Converting…" : item.status === "error" ? "Error" : "Ready";
+    status.textContent = { converting: "Converting…", error: "Error", ready: item.note ? "Ready — see note" : "Ready" }[item.status];
+    row.title = item.error || item.note || "";
     const rm = document.createElement("button");
     rm.className = "qrm";
     rm.type = "button";
@@ -2718,12 +2842,19 @@ function renderQueue() {
   els.go.textContent = queue.length >= 2 ? `Generate ${queue.length} audiobooks` : "Generate audiobook";
 }
 
+// Why a file failed, or what to check in one that converted with a warning. The
+// log line belongs to the run while one is going.
+function explainQueueItem(item) {
+  if (busy.generating) return;
+  log(item.error ? `Couldn't read ${item.name}: ${item.error}` : item.note ? `${item.name}: ${item.note}` : "");
+}
+
 function selectQueueItem(i) {
   activeQueueIndex = i;
   els.md.value = queue[i].markdown;
-  docTitle = queue[i].title;
   renderQueue();
   refresh();
+  explainQueueItem(queue[i]);
 }
 
 function removeFromQueue(i) {
@@ -2758,11 +2889,11 @@ async function convertQueueItem(item, bytesPromise) {
     item.error = e.message || String(e);
   }
   renderQueue();
-  if (activeQueueIndex === queue.indexOf(item)) { els.md.value = item.markdown; refresh(); }
+  if (activeQueueIndex === queue.indexOf(item)) { els.md.value = item.markdown; refresh(); explainQueueItem(item); }
 }
 
 async function addFiles(files) {
-  els.fatal.classList.add("hidden");
+  clearFatal();
   const list = [...files];
   if (!list.length) return;
 
@@ -2773,8 +2904,8 @@ async function addFiles(files) {
   for (const f of list) {
     const kind = kindOf(f);
     const item = {
-      id: ++queueSeq, name: f.name, kind,
-      title: slugify(f.name.replace(/\.[^.]+$/, ""), "audiobook-" + queueSeq),
+      name: f.name, kind,
+      title: slugify(f.name.replace(/\.[^.]+$/, ""), "audiobook-" + ++queueSeq),
       markdown: "", status: "converting",
     };
     queue.push(item);
@@ -2799,7 +2930,7 @@ async function loadSingleFile(f) {
     return;
   }
 
-  els.go.disabled = true;
+  setBusy("reading", busy.reading + 1);
   log(kind === "pdf" ? "Reading the PDF…" : "Reading the EPUB…");
   try {
     const bytes = new Uint8Array(await f.arrayBuffer());
@@ -2828,7 +2959,7 @@ async function loadSingleFile(f) {
     refresh();
     fatal(e.message || String(e));
   } finally {
-    els.go.disabled = false;
+    setBusy("reading", busy.reading - 1);
   }
 }
 
@@ -2841,40 +2972,27 @@ for (const ev of ["dragleave", "drop"]) {
   els.drop.addEventListener(ev, e => { e.preventDefault(); els.drop.classList.remove("over"); });
 }
 els.drop.addEventListener("drop", e => { if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
-for (const el of [els.md, els.split, els.maxChunk, els.code, els.tables, els.numberLists, els.speed, els.format]) {
+els.md.addEventListener("input", onTextInput);
+for (const el of [els.split, els.maxChunk, els.maxFile, els.code, els.tables, els.numberLists, els.speed, els.format]) {
   el.addEventListener("input", refresh);
   el.addEventListener("change", refresh);
 }
 
 /* ------------------------------------------------------------------ *
- * Synthesis. WebGPU runs directly on the main thread: GPU synthesis is
- * fast enough (see Performance in README) that briefly blocking the tab
- * is a fair trade, and it sidesteps browsers where a page can get a
- * WebGPU adapter on the main thread but not from inside a dedicated
- * Worker — a real, observed split where GPU synthesis silently downgrades
- * to CPU speed with no error at all, because the *worker's* adapter
- * request is the one that fails. WASM/CPU, which is slow enough that a
- * responsive tab actually matters, still runs in a Web Worker, built from
- * a Blob URL to keep this a single-file app.
+ * Synthesis.
  *
- * ensureModel/synthSection/the two job runners below are written once and
- * used unmodified in both places: called directly, as real functions, on
- * the main thread; and embedded into the worker's source via
- * Function#toString() (same as the pure encoders/muxer below) for the
- * worker. Each takes the mutable bits it needs (the loaded model, an "am
- * I cancelled" flag, ...) as a `state` object and reports progress and
- * results through an `emit` callback, rather than through module-scoped
- * variables or a bare `postMessage` — the one thing that actually differs
- * between a Worker and the main thread.
+ * WebGPU runs on the main thread: it is fast enough (see Performance in
+ * README) that briefly blocking the tab is a fair trade, and on some
+ * browsers a page can get a WebGPU adapter but a worker can't, which used
+ * to drop GPU runs to CPU speed without a word. WASM/CPU is slow enough that
+ * a responsive tab matters, so it runs in a Web Worker. startSynthesis() is
+ * the one place that applies this rule.
  *
- * The worker itself is built from a Blob URL rather than a second file, to
- * keep this a single-file app. It is deliberately a classic worker, not
- * `{ type: "module" }`: it only ever uses dynamic import() to reach
- * kokoro-js, never a static import, so it does not need module semantics —
- * and a module worker loaded from a blob: URL fails to start at all when
- * the page's own origin is null, which is exactly what file:// is. A
- * classic worker from the same blob: URL has no such restriction, so
- * opening this file directly still works.
+ * Both run the same functions. The worker's source is assembled from them
+ * with Function#toString() (see WORKER_FUNCTIONS), to keep this a
+ * single-file app, so whatever they use has to be on that list too. They
+ * take what they change as a `state` object and report through an `emit`
+ * callback, which is the one thing that differs between the two places.
  * ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ *
@@ -3200,60 +3318,33 @@ async function loadModel(mod, device, dtype, state, emit) {
   });
 }
 
-// The caller (runGenerateJob / the preview click handler) only ever asks
-// for "webgpu" here after its own navigator.gpu/requestAdapter() check on
-// whichever context is about to run this already passed — for the main
-// thread, or, for the worker's own copy of this same function, re-checked
-// from inside the worker, since a worker's WebGPU support is not always
-// the same as the main thread's. Either way this still re-verifies and
-// falls back to WASM rather than failing outright if that turns out to
-// have been optimistic (an adapter that exists but can't actually stand
-// up a session, e.g. a buffer-size limit).
-async function ensureModel(device, dtype, state, emit) {
-  if (device === "webgpu") {
-    let usable = false;
-    try { usable = !!(self.navigator.gpu && await self.navigator.gpu.requestAdapter()); }
-    catch { usable = false; }
-    if (!usable) {
-      emit({ evt: "deviceFallback", requested: device, actual: "wasm",
-        reason: "no WebGPU adapter is available" });
-      device = "wasm"; dtype = "q8";
-    }
-  }
+const newSynthesisState = () => ({ tts: null, ttsKey: "", TextSplitterStream: null, cancelled: false });
 
+function releaseModel(state) {
+  const tts = state.tts;
+  state.tts = null;
+  state.ttsKey = "";
+  try { tts?.model?.dispose?.()?.catch?.(() => {}); } catch {}
+}
+
+// Loads the model unless this one is already loaded. A failure is thrown, not
+// worked around: see fallbackToWasm for what happens when it was WebGPU's.
+async function ensureModel(device, dtype, state, emit) {
   const key = device + "|" + dtype;
-  if (state.tts && state.ttsKey === key) { state.resolvedDevice = device; return state.tts; }
-  if (state.tts) {
-    try { state.tts.model?.dispose?.(); } catch {}
-    state.tts = null; state.ttsKey = "";
-  }
+  if (state.tts && state.ttsKey === key) return;
+  releaseModel(state);
 
   // Before the first import, not after: the library decides whether a
   // cache exists at all at the moment it is first evaluated.
   installModelCache(emit);
   const mod = await importKokoro(emit);
-  try {
-    state.tts = await loadModel(mod, device, dtype, state, emit);
-  } catch (e) {
-    // The adapter existed but onnxruntime's WebGPU backend still failed to
-    // actually stand up a session — fall back once rather than fail the run.
-    if (device !== "webgpu") throw e;
-    emit({ evt: "deviceFallback", requested: device, actual: "wasm", reason: e.message || String(e) });
-    device = "wasm"; dtype = "q8";
-    state.tts = await loadModel(mod, device, dtype, state, emit);
-  }
-  state.ttsKey = device + "|" + dtype;
-  state.resolvedDevice = device;
-
-  let voices = [];
-  try {
-    const list = state.tts.list_voices?.();
-    voices = Array.isArray(list) ? list : Object.keys(list || {});
-  } catch {}
-  emit({ evt: "modelReady", voices, device, dtype });
-  return state.tts;
+  state.tts = await loadModel(mod, device, dtype, state, emit);
+  state.ttsKey = key;
+  emit({ evt: "modelReady" });
 }
 
+// Returns 16-bit PCM, half the size of the samples the model produces: a long
+// book is held in memory until it is finished.
 async function synthSection(text, voice, speed, onChunk, state) {
   // kokoro-js's TextSplitterStream will not end a sentence while a quote or
   // bracket it has seen is still "open", and it counts a plural possessive
@@ -3278,161 +3369,162 @@ async function synthSection(text, voice, speed, onChunk, state) {
   splitter.push(text);
   splitter.close();
   await consume;
-  return concatFloat32(chunks);
+  return toPcm16(concatFloat32(chunks));
 }
 
-async function encodeFormat(fmt, float32, chapters, title) {
-  if (fmt === "mp3") return encodeMp3(float32);
-  if (fmt === "m4b") return encodeM4b(float32, chapters, title);
-  return encodeWav(float32);
-}
-
-async function runPreviewInline(msg, state, emit) {
+async function runPreview({ text, voice, speed, device, dtype }, state, emit) {
   try {
-    state.cancelled = false;
-    await ensureModel(msg.device, msg.dtype, state, emit);
-    const audio = await synthSection(msg.text, msg.voice, msg.speed, () => {}, state);
-    const buf = await (await encodeWav(audio)).arrayBuffer();
-    emit({ evt: "previewDone", buf }, [buf]);
+    await ensureModel(device, dtype, state, emit);
+    const pcm = await synthSection(text, voice, speed, () => {}, state);
+    emit({ evt: "previewDone", blob: encodeWav(pcm) });
   } catch (err) {
-    // canRetryWasm: ensureModel already retries a WebGPU failure on WASM
-    // once, in place — but onnxruntime-web memoizes session creation in a
-    // module-level promise it never clears on rejection, so if that first
-    // attempt already failed once for a *different* device in this same
-    // worker/tab, the in-place retry just re-awaits and re-throws that
-    // stale rejection. Tell the caller so it can fall back to a fresh
-    // worker instead, which is the only way to get a clean second attempt.
-    emit({ evt: "error", message: err.message || String(err), canRetryWasm: msg.device === "webgpu" });
+    emit({ evt: "previewError", message: err.message || String(err), device });
   }
 }
 
-async function runGenerateInline(jobId, sections, settings, state, emit) {
-  const { voice, speed, format, device, dtype, docTitle } = settings;
-  state.cancelled = false;
+// Puts items in order into as few groups of at most `limit` seconds as will
+// hold them (0 = no limit), and of all the ways to do that takes the most even
+// one, so that a book just over the limit isn't cut into a full file and a scrap.
+// An item gets a group to itself if it is over the limit or marked `alone`.
+function packBySeconds(items, limit) {
+  if (!items.length) return [];
+  if (!(limit > 0)) return [items];
+  // best[n]: the best way to group the first n items, whose last group starts at
+  // `start`. For the same number of groups, a smaller sum of squares is more even.
+  const best = [{ groups: 0, squares: 0 }];
+  for (let end = 1; end <= items.length; end++) {
+    let seconds = 0;
+    for (let start = end - 1; start >= 0; start--) {
+      seconds += items[start].seconds;
+      if (start < end - 1 && (seconds > limit || items[start].alone || items[end - 1].alone)) break;
+      const groups = best[start].groups + 1, squares = best[start].squares + seconds ** 2;
+      const b = best[end];
+      if (!b || groups < b.groups || (groups === b.groups && squares < b.squares)) best[end] = { groups, squares, start };
+    }
+  }
+  const packs = [];
+  for (let end = items.length; end > 0; end = best[end].start) packs.unshift(items.slice(best[end].start, end));
+  return packs;
+}
+
+// chapters: [{ title, pieces: [text] }]. What comes back is one file per
+// chapter, then the complete book, or volumes of it if it is longer than
+// maxFileSeconds. A book of one chapter is only the latter, and an M4B has its
+// chapters inside it, so neither gets chapter files.
+async function runGenerate(request, state, emit) {
+  const { jobId, chapters, voice, speed, format, device, dtype, docTitle, maxFileSeconds } = request;
   try {
     await ensureModel(device, dtype, state, emit);
     const t0 = Date.now();
-    let doneChars = 0, totalSamples = 0;
-    const totalChars = sections.reduce((n, s) => n + s.text.length, 0) || 1;
-    const all = [];
-    const chapters = [];
+    const totalChars = chapters.reduce((n, c) => c.pieces.reduce((m, text) => m + text.length, n), 0) || 1;
+    const wantChapterFiles = chapters.length > 1 && format !== "m4b";
+    // Audio is kept as PCM, or for MP3 already encoded. MP3 frames simply
+    // follow one another, so joining those saves encoding everything again for
+    // each file it is in, and keeping hours of raw audio in memory.
+    const files = []; // { title, audio: [...], seconds, alone }: a chapter, or part of one
+    const join = items => ({
+      audio: items.flatMap(x => x.audio),
+      seconds: items.reduce((n, x) => n + x.seconds, 0),
+    });
+    const toBlob = (items, title) => {
+      const { audio } = join(items);
+      if (format === "mp3") return new Blob(audio, { type: "audio/mpeg" });
+      if (format === "wav") return encodeWav(audio);
+      let startSample = 0;
+      const marks = items.map(x => {
+        const mark = { title: x.title, startSample };
+        startSample += Math.round(x.seconds * SAMPLE_RATE);
+        return mark;
+      });
+      return encodeM4b(audio, marks, title);
+    };
+    let doneChars = 0, totalSamples = 0, chapterFiles = 0;
 
-    for (let i = 0; i < sections.length; i++) {
-      if (state.cancelled) break;
-      const s = sections[i];
-      const label = s.title || (sections.length > 1 ? "Part " + (i + 1) : "Audiobook");
-      chapters.push({ title: label, startSample: totalSamples });
+    for (let i = 0; i < chapters.length && !state.cancelled; i++) {
+      const { title, pieces } = chapters[i];
+      const label = title || (chapters.length > 1 ? "Part " + (i + 1) : "Audiobook");
 
-      const audio = await synthSection(s.text, voice, speed, added => {
-        totalSamples += added;
-        const secs = totalSamples / SAMPLE_RATE;
-        const elapsed = (Date.now() - t0) / 1000;
-        emit({
-          evt: "sectionProgress", jobId, index: i, count: sections.length, label,
-          frac: (doneChars + s.text.length * 0.5) / totalChars,
-          secs, elapsed, rtf: elapsed / Math.max(secs, 0.001),
-        });
-      }, state);
-
-      doneChars += s.text.length;
-      emit({ evt: "sectionProgress", jobId, index: i, count: sections.length, label, frac: doneChars / totalChars });
-      if (state.cancelled) break;
-      if (!audio.length) continue;
-      all.push(audio);
-
-      if (sections.length > 1 && format !== "m4b") {
-        const n = String(i + 1).padStart(2, "0");
-        const blob = await encodeFormat(format, audio);
-        const buf = await blob.arrayBuffer();
-        emit({ evt: "sectionDone", jobId, index: i, label, n, buf, mime: blob.type, seconds: audio.length / SAMPLE_RATE }, [buf]);
+      const made = [];
+      for (let k = 0; k < pieces.length && !state.cancelled; k++) {
+        const progress = { evt: "sectionProgress", jobId, index: i, count: chapters.length,
+          label: pieces.length > 1 ? `${label} (${k + 1}/${pieces.length})` : label };
+        const pcm = await synthSection(pieces[k], voice, speed, added => {
+          totalSamples += added;
+          const secs = totalSamples / SAMPLE_RATE;
+          const elapsed = (Date.now() - t0) / 1000;
+          emit({ ...progress, frac: (doneChars + pieces[k].length * 0.5) / totalChars, secs, elapsed, rtf: elapsed / Math.max(secs, 0.001) });
+        }, state);
+        doneChars += pieces[k].length;
+        emit({ ...progress, frac: doneChars / totalChars });
+        if (state.cancelled || !pcm.length) continue;
+        if (format === "mp3") emit({ ...progress, evt: "encoding" });
+        const audio = format === "mp3" ? await encodeMp3(pcm, SAMPLE_RATE, 128, () => state.cancelled) : pcm;
+        made.push({ audio: [audio], seconds: pcm.length / SAMPLE_RATE });
       }
+      if (state.cancelled) break;
+
+      // Normally one file. A chapter too long for one is cut between pieces, and
+      // its parts then stay out of volumes with other chapters, so that every
+      // volume starts at the start of a chapter if it possibly can.
+      const packs = packBySeconds(made, maxFileSeconds);
+      packs.forEach((pack, k) => {
+        const parts = packs.length, part = parts > 1 ? k + 1 : 0;
+        const file = { ...join(pack), title: part ? `${label} (part ${part} of ${parts})` : label, alone: parts > 1 };
+        files.push(file);
+        if (!wantChapterFiles) return;
+        chapterFiles++;
+        emit({ evt: "chapterDone", jobId, label, number: i + 1, count: chapters.length,
+          part, parts, blob: toBlob([file]), seconds: file.seconds });
+      });
     }
 
-    if (state.cancelled) { emit({ jobId, evt: "cancelled" }); return; }
-    if (!all.length) { emit({ jobId, evt: "error", message: "No audio was produced." }); return; }
+    if (state.cancelled) { emit({ evt: "cancelled", jobId }); return; }
+    if (!files.length) throw new Error("No audio was produced.");
 
-    emit({ jobId, evt: "encoding" });
-    const full = concatFloat32(all);
-    const blob = await encodeFormat(format, full, chapters, docTitle);
-    const buf = await blob.arrayBuffer();
-    const elapsed = (Date.now() - t0) / 1000;
-    const secs = full.length / SAMPLE_RATE;
-    emit({ jobId, evt: "bookDone", buf, mime: blob.type, seconds: secs }, [buf]);
-    emit({ jobId, evt: "done", elapsed, secs, device: state.resolvedDevice });
+    // If no two chapters fit in a volume together, volumes would only be the
+    // chapter files over again.
+    const packed = packBySeconds(files, maxFileSeconds);
+    const volumes = chapterFiles && packed.length > 1 && packed.length === files.length ? [] : packed;
+    volumes.forEach((pack, k) => {
+      const volume = volumes.length > 1 ? k + 1 : 0;
+      emit({ evt: "bookDone", jobId, volume, volumes: volumes.length,
+        blob: toBlob(pack, volume ? `${docTitle}, volume ${volume} of ${volumes.length}` : docTitle),
+        seconds: join(pack).seconds, hasChapterFiles: chapterFiles > 0 });
+    });
+    emit({ evt: "done", jobId, device, dtype, volumes: volumes.length });
   } catch (err) {
-    // See the matching comment in runPreviewInline for why a WebGPU failure
-    // here is worth a fresh-worker retry rather than failing the whole job.
-    emit({ jobId, evt: "error", message: err.message || String(err), canRetryWasm: device === "webgpu" });
+    emit({ evt: "error", jobId, message: err.message || String(err), device });
   }
 }
 
-// State for synthesis that runs right here on the main thread (WebGPU
-// jobs) — kept separate from the worker's own copy of the same shape, so
-// a cached WebGPU model here and a cached WASM model in the worker can
-// coexist if the user switches Device back and forth.
-const mainThreadState = { tts: null, ttsKey: "", TextSplitterStream: null, cancelled: false, resolvedDevice: null };
-
-async function webgpuUsableHere() {
-  try { return !!(navigator.gpu && await navigator.gpu.requestAdapter()); }
-  catch { return false; }
+function handleSynthesis(msg, state, emit) {
+  if (msg.cmd === "cancel") { state.cancelled = true; return; }
+  state.cancelled = false;
+  (msg.cmd === "preview" ? runPreview : runGenerate)(msg, state, emit);
 }
 
-const WORKER_SRC = `
-"use strict";
-const SAMPLE_RATE = ${SAMPLE_RATE};
-const MODEL_ID = ${JSON.stringify(MODEL_ID)};
-const KOKORO_URL = ${JSON.stringify(KOKORO_URL)};
-const KOKORO_ESM_URL = ${JSON.stringify(KOKORO_ESM_URL)};
-const LAMEJS_URL = ${JSON.stringify(LAMEJS_URL)};
-let lamePromise = null;
-
-const toPcm16 = ${toPcm16.toString()};
-const encodeWav = ${encodeWav.toString()};
-const encodeMp3 = ${encodeMp3.toString()};
-const concatFloat32 = ${concatFloat32.toString()};
-
-const beU32 = ${beU32.toString()};
-const beU16 = ${beU16.toString()};
-const asciiBytes = ${asciiBytes.toString()};
-const concatBytes = ${concatBytes.toString()};
-const packLang = ${packLang.toString()};
-const LANG_UND = packLang("und");
-const IDENTITY_MATRIX = ${JSON.stringify(IDENTITY_MATRIX)};
-const makeMp4Writer = ${makeMp4Writer.toString()};
-const patchU32 = ${patchU32.toString()};
-const MP4_MOVIE_TIMESCALE = ${MP4_MOVIE_TIMESCALE};
-const buildM4bBytes = ${buildM4bBytes.toString()};
-const encodeM4b = ${encodeM4b.toString()};
-
-const makeModelCache = ${makeModelCache.toString()};
-const installModelCache = ${installModelCache.toString()};
-const assetBytes = ${assetBytes.toString()};
-const assetUrl = ${assetUrl.toString()};
-const importAsset = ${importAsset.toString()};
-const loadEngine = ${loadEngine.toString()};
-const importKokoro = ${importKokoro.toString()};
-const loadModel = ${loadModel.toString()};
-const ensureModel = ${ensureModel.toString()};
-const synthSection = ${synthSection.toString()};
-const encodeFormat = ${encodeFormat.toString()};
-const runPreviewInline = ${runPreviewInline.toString()};
-const runGenerateInline = ${runGenerateInline.toString()};
-
-// This worker only ever runs the WASM/CPU path — see the comment above
-// runGenerateJob() on the main thread for why WebGPU jobs never reach here.
-const workerState = { tts: null, ttsKey: "", TextSplitterStream: null, cancelled: false, resolvedDevice: null };
-const emit = (msg, transfer) => postMessage(msg, transfer);
-
-self.onmessage = async (e) => {
-  const msg = e.data;
-  if (msg.cmd === "cancel") { workerState.cancelled = true; return; }
-  if (msg.cmd === "preview") { await runPreviewInline(msg, workerState, emit); return; }
-  if (msg.cmd === "generate") {
-    const { jobId, sections, ...settings } = msg;
-    await runGenerateInline(jobId, sections, settings, workerState, emit);
-  }
+const WORKER_CONSTANTS = {
+  SAMPLE_RATE, MODEL_ID, KOKORO_URL, KOKORO_ESM_URL, LAMEJS_URL,
+  LANG_UND, IDENTITY_MATRIX, MP4_MOVIE_TIMESCALE,
 };
-`;
+const WORKER_FUNCTIONS = [
+  toPcm16, pcmChunks, concatFloat32, encodeWav, yieldToPage, encodeMp3,
+  beU32, beU16, asciiBytes, concatBytes, makeMp4Writer, patchU32, buildM4bParts, encodeM4b,
+  makeModelCache, installModelCache, assetBytes, assetUrl, importAsset, loadEngine, importKokoro,
+  loadModel, releaseModel, ensureModel, synthSection, runPreview, packBySeconds, runGenerate, handleSynthesis,
+];
+const WORKER_SRC = [
+  '"use strict";',
+  ...Object.entries(WORKER_CONSTANTS).map(([name, value]) => `const ${name} = ${JSON.stringify(value)};`),
+  "let lamePromise = null;",
+  ...WORKER_FUNCTIONS.map(String),
+  `const state = (${newSynthesisState})();`,
+  "self.onmessage = e => handleSynthesis(e.data, state, msg => postMessage(msg));",
+].join("\n");
+
+// For runs on this thread (WebGPU). Separate from the worker's, so a WebGPU
+// model here and a WASM one there can both stay loaded.
+const mainThreadState = newSynthesisState();
 
 let worker = null;
 function getWorker() {
@@ -3459,46 +3551,65 @@ function getWorker() {
       ". Click Generate (or Preview) again — a fresh attempt starts a new worker.";
     fatal(message);
     if (activeJob) { const job = activeJob; activeJob = null; job.reject(new Error(message)); }
-    if (previewInFlight) resetPreviewButton();
+    if (busy.previewing) setBusy("previewing", false);
   };
   return worker;
 }
 
-// Used only to recover from a failed WebGPU load (see canRetryWasm below).
-// onnxruntime-web memoizes session creation in a module-level promise it
-// never clears on failure, so a retry within the SAME worker would just
-// re-await that stale rejection and fail identically no matter what device
-// the retry asks for — a fresh worker is a fresh module registry, which is
-// the only way to actually get a clean second attempt.
 function resetWorker() {
-  if (worker) { try { worker.terminate(); } catch {} }
+  if (worker) worker.terminate();
   worker = null;
 }
 
-function pickDevice() {
-  if (els.device.value !== "auto") return els.device.value;
-  return navigator.gpu ? "webgpu" : "wasm";
+// msg: { cmd: "preview" | "generate", device, dtype, ... }; what comes back
+// goes to onSynthesisEvent either way.
+function startSynthesis(msg) {
+  if (msg.device === "webgpu") handleSynthesis(msg, mainThreadState, onSynthesisEvent);
+  else getWorker().postMessage(msg);
 }
-function pickDtype(device) {
-  if (els.dtype.value !== "auto") return els.dtype.value;
+
+function cancelSynthesis() {
+  mainThreadState.cancelled = true;
+  if (worker) worker.postMessage({ cmd: "cancel" });
+}
+
+// The Device and Precision settings, turned into what will really be used.
+// Having navigator.gpu is not enough: it may have no adapter to offer.
+async function pickBackend() {
+  let device = els.device.value;
+  if (device === "auto") device = navigator.gpu ? "webgpu" : "wasm";
+  if (device === "webgpu") {
+    let adapter = null;
+    try { adapter = await navigator.gpu?.requestAdapter(); } catch {}
+    if (!adapter) {
+      log("WebGPU isn't available here — continuing on WASM (CPU) instead. This will be slower but still works.");
+      return { device: "wasm", dtype: "q8" };
+    }
+  }
   // q8 kernels are the well-trodden path on WASM; WebGPU is happiest in fp32.
-  return device === "webgpu" ? "fp32" : "q8";
+  const auto = device === "webgpu" ? "fp32" : "q8";
+  return { device, dtype: els.dtype.value === "auto" ? auto : els.dtype.value };
 }
 
 function fmtTime(s) {
-  const m = Math.floor(s / 60), sec = Math.round(s % 60);
-  return `${m}:${String(sec).padStart(2, "0")}`;
+  const total = Math.round(s); // first, or 119.6 comes out as "1:60"
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
 const objectUrls = [];
-const trackFiles = []; // { name, blob } for every track currently listed, for the zip button
+const zipFiles = []; // { name, blob } for what the zip button packs: not every track, see bookDone
 
-function addTrack(name, filename, blob, seconds, { first = false, zipName = filename } = {}) {
+// Padded so that the files sort in order.
+const padNumber = (n, count) => String(n).padStart(String(count).length, "0");
+
+// zipName: its path in the .zip, or null to leave it out of there. onTop lists
+// it above the chapters rather than after them.
+function addTrack(name, filename, blob, seconds, { onTop = false, isChapter = false, zipName = filename } = {}) {
   const url = URL.createObjectURL(blob);
   objectUrls.push(url);
 
   const div = document.createElement("div");
-  div.className = "track";
+  div.className = isChapter ? "track chapter" : "track";
   const top = document.createElement("div");
   top.className = "top";
   const b = document.createElement("b");
@@ -3519,23 +3630,25 @@ function addTrack(name, filename, blob, seconds, { first = false, zipName = file
   audio.src = url;
   div.append(top, audio);
 
-  if (first) { els.tracks.prepend(div); trackFiles.unshift({ name: zipName, blob }); }
-  else { els.tracks.appendChild(div); trackFiles.push({ name: zipName, blob }); }
+  els.tracks.insertBefore(div, onTop ? els.tracks.querySelector(".chapter") : null);
+  if (zipName) zipFiles.push({ name: zipName, blob });
+  if (isChapter) els.dlZip.textContent = "Download chapters as .zip";
   els.results.classList.remove("hidden");
 }
 
-// One in-flight job at a time; batches run their books sequentially through
-// the same place (worker or here on the main thread, per device), so a
-// cached model carries over between them.
 let cancelled = false;
 let jobSeq = 0;
-let activeJob = null; // { jobId, resolve, reject, bookLabel, bookIndex, bookCount, flatPrefix, zipPrefix, docTitle, ext, sections, settings }
+let activeJob = null; // { request, book, resolve, reject } — see runGenerateJob
 let previewUrl = null;
-let previewInFlight = false; // set while a preview request is outstanding; nothing else tracks it (no jobId)
 
-// Device/Precision are switched to the working combination and remembered,
-// so the next click — and, within a batch, every remaining book — goes
-// straight to WASM instead of repeating the same failed load every time.
+// An adapter can exist and still be unable to run the model (a buffer-size
+// limit, say). The switch to WASM is made in the settings and saved, so the
+// same failed load isn't repeated on the next click.
+//
+// It also starts a new worker. onnxruntime-web keeps the outcome of its first
+// session in a module-level promise that it never clears, so after a failure
+// every later attempt in the same place fails the same way, on any device.
+// That is why ensureModel() doesn't simply try again where it is.
 function fallbackToWasm(message) {
   log(
     "WebGPU couldn't load the voice model on this graphics hardware (" + message +
@@ -3544,17 +3657,8 @@ function fallbackToWasm(message) {
   els.device.value = "wasm";
   if (els.dtype.value === "auto") els.dtype.value = "q8";
   saveSettings();
-  // A fresh worker, not the one that just failed: onnxruntime-web memoizes
-  // session creation in a module-level promise it never clears on failure,
-  // so retrying in the same worker would just re-await that stale rejection
-  // and fail identically no matter what device this retry asks for.
   resetWorker();
-}
-
-function resetPreviewButton() {
-  previewInFlight = false;
-  els.previewVoice.disabled = false;
-  els.previewVoice.textContent = "▶ Preview";
+  return { device: "wasm", dtype: "q8" };
 }
 
 /* ---- saved voice model: status line, clear button, persistence ---- */
@@ -3603,6 +3707,10 @@ async function refreshCacheStatus() {
   if (models.length && engineSaved && !engineProblem) {
     text = "Voice model and speech engine saved on this device" +
       (total ? " (" + Math.round(total / 1048576) + " MB)" : "") + " — works without internet.";
+    // Each voice is a small file of its own, fetched the first time it is used.
+    if (!entries.some(e => e.url.endsWith(`/voices/${els.voice.value}.bin`))) {
+      text = text.slice(0, -1) + `, once the ${els.voice.value} voice has been used online (0.5 MB).`;
+    }
   } else if (models.length && engineProblem) {
     text = "Voice model saved on this device. ⚠ " + sentence(engineProblem);
   } else if (models.length) {
@@ -3622,8 +3730,10 @@ async function refreshCacheStatus() {
   els.clearCache.classList.toggle("hidden", !(models.length || engine.length));
 }
 
+els.voice.addEventListener("change", refreshCacheStatus);
+
 els.clearCache.addEventListener("click", async () => {
-  if (activeJob || previewInFlight) { // don't pull the model out from under a running job
+  if (busy.generating || busy.previewing) { // don't pull the model out from under a running job
     fatal("Wait for the current job to finish, then clear the saved files.");
     return;
   }
@@ -3633,7 +3743,7 @@ els.clearCache.addEventListener("click", async () => {
     // Drop the copies already loaded in memory too, so the next run really
     // starts from what is (no longer) on disk instead of silently reusing them.
     resetWorker();
-    mainThreadState.tts = null; mainThreadState.ttsKey = "";
+    releaseModel(mainThreadState);
     globalThis.__zabEngine = null;
     cacheProblem = null; engineProblem = null;
   } catch (e) {
@@ -3651,15 +3761,15 @@ function keepModelStorage() {
   try { navigator.storage?.persist?.().catch(() => {}); } catch {}
 }
 
-function onSynthesisEvent(msg) {
-  if (msg.evt === "cacheEvent") { noteCacheEvent(msg); return; }
-  if (msg.evt === "assetLoading") {
+// Everything a run reports back, from the worker or from this thread.
+const SYNTHESIS_EVENTS = {
+  cacheEvent: noteCacheEvent,
+  assetLoading(msg) {
     log(msg.fromCache
       ? "Loading the speech engine from this device's saved copy…"
       : "Downloading the speech engine (about 24 MB, first run only — it's kept for next time)…");
-    return;
-  }
-  if (msg.evt === "modelProgress") {
+  },
+  modelProgress(msg) {
     progress(msg.loaded / msg.total);
     const lead = msg.fromCache
       ? "Loading Kokoro-82M from this device's saved copy"
@@ -3667,229 +3777,188 @@ function onSynthesisEvent(msg) {
         ? "Downloading Kokoro-82M"
         : "Downloading Kokoro-82M (first run only — it's kept for next time)";
     log(`${lead} — ${(msg.loaded / 1048576).toFixed(1)} MB of ${(msg.total / 1048576).toFixed(1)} MB`);
-    return;
-  }
-  if (msg.evt === "deviceFallback") {
-    log(`WebGPU wasn't usable here (${msg.reason}) — continuing on WASM (CPU) instead. This will be slower but still works.`);
-    return;
-  }
-  if (msg.evt === "modelReady") {
-    if (msg.voices?.length) fillVoices([["Voices", msg.voices.map(id => [id, id])]], pendingVoice || els.voice.value);
-    pendingVoice = null;
+  },
+  modelReady() {
     progress(null);
     refreshCacheStatus();
-    return;
-  }
-  if (msg.evt === "previewDone") {
+  },
+  previewDone(msg) {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
-    const blob = new Blob([msg.buf], { type: "audio/wav" });
-    previewUrl = URL.createObjectURL(blob);
+    previewUrl = URL.createObjectURL(msg.blob);
     els.previewAudio.src = previewUrl;
     els.previewAudio.classList.remove("hidden");
     els.previewAudio.play().catch(() => {}); // autoplay can be blocked; the controls still work
-    resetPreviewButton();
-    return;
-  }
-  // A preview's own error path (cmd:"preview" posts {evt:"error"} with no
-  // jobId) has to be caught here, before the activeJob/jobId gate below —
-  // that gate is scoped to generate() jobs and would otherwise silently
-  // drop every preview failure, leaving the button stuck on "Loading…"
-  // forever with no feedback at all.
-  if (msg.evt === "error" && msg.jobId == null) {
-    if (previewInFlight) {
-      if (msg.canRetryWasm) {
-        fallbackToWasm(msg.message);
-        const sample = "This is what your audiobook will sound like.";
-        getWorker().postMessage({ cmd: "preview", text: sample, voice: els.voice.value, speed: +els.speed.value || 1, device: "wasm", dtype: "q8" });
-        return; // still loading; wait for the retried attempt's events
-      }
-      resetPreviewButton();
-      fatal(msg.message || "The voice preview failed.");
-    }
-    return;
-  }
+    setBusy("previewing", false);
+    log("");
+    refreshCacheStatus();
+  },
+  previewError(msg) {
+    if (msg.device === "webgpu") { startSynthesis(previewRequest(fallbackToWasm(msg.message))); return; }
+    setBusy("previewing", false);
+    progress(null);
+    log("");
+    fatal(msg.message || "The voice preview failed.");
+  },
+};
 
-  const job = activeJob;
-  if (!job || msg.jobId !== job.jobId) return;
-
-  if (msg.evt === "sectionProgress") {
-    if (msg.frac != null) progress((job.bookIndex + msg.frac) / job.bookCount);
+// The same for one book of a Generate run; `job` is the one in progress.
+const JOB_EVENTS = {
+  sectionProgress({ book }, msg) {
+    progress((book.index + msg.frac) / book.count);
     const suffix = msg.secs != null
       ? ` — ${fmtTime(msg.secs)} of audio · ${msg.elapsed.toFixed(1)}s elapsed · RTF ${msg.rtf.toFixed(2)}x`
       : "";
-    log(`${job.bookLabel}[${msg.index + 1}/${msg.count}] ${msg.label}${suffix}`);
-    return;
-  }
-  if (msg.evt === "encoding") { log(`${job.bookLabel}Encoding the complete book…`); return; }
-  if (msg.evt === "sectionDone") {
-    const slug = slugify(msg.label, "part-" + msg.n);
-    addTrack(`${job.bookLabel}${msg.label}`, `${job.flatPrefix}${msg.n}-${slug}.${job.ext}`,
-      new Blob([msg.buf], { type: msg.mime }), msg.seconds, { zipName: `${job.zipPrefix}${msg.n}-${slug}.${job.ext}` });
-    return;
-  }
-  if (msg.evt === "bookDone") {
-    addTrack(`${job.bookLabel}Complete book`, `${job.docTitle}.${job.ext}`,
-      new Blob([msg.buf], { type: msg.mime }), msg.seconds, { first: job.bookCount <= 1 });
-    return;
-  }
-  if (msg.evt === "done" || msg.evt === "cancelled" || msg.evt === "error") {
-    if (msg.evt === "error" && msg.canRetryWasm) {
-      fallbackToWasm(msg.message);
-      getWorker().postMessage({
-        cmd: "generate", jobId: job.jobId, sections: job.sections,
-        ...job.settings, device: "wasm", dtype: "q8",
-      });
-      return; // same job, same jobId — wait for the retried attempt's events
+    log(`${book.label}[${msg.index + 1}/${msg.count}] ${msg.label}${suffix}`);
+  },
+  encoding({ book }, msg) { log(`${book.label}[${msg.index + 1}/${msg.count}] ${msg.label} — encoding MP3…`); },
+  chapterDone({ book, request }, msg) {
+    const number = padNumber(msg.number, Math.max(10, msg.count));
+    const file = `${number}-${slugify(msg.label, "part-" + number)}${msg.part ? "-part-" + padNumber(msg.part, msg.parts) : ""}.${request.format}`;
+    addTrack(book.label + msg.label + (msg.part ? ` (part ${msg.part} of ${msg.parts})` : ""),
+      book.flatPrefix + file, msg.blob, msg.seconds, { isChapter: true, zipName: book.zipPrefix + file });
+  },
+  bookDone({ book, request }, msg) {
+    const file = `${request.docTitle}${msg.volume ? "-volume-" + padNumber(msg.volume, msg.volumes) : ""}.${request.format}`;
+    addTrack(book.label + (msg.volume ? `Volume ${msg.volume} of ${msg.volumes}` : "Complete book"), file, msg.blob, msg.seconds,
+      { onTop: book.count <= 1, zipName: msg.hasChapterFiles ? null : (msg.volume ? book.zipPrefix : "") + file });
+  },
+  done: finishJob,
+  cancelled: finishJob,
+  error(job, msg) {
+    if (cancelled) { finishJob(job, msg); return; }
+    if (msg.device === "webgpu") { // the same job again, as the same jobId
+      Object.assign(job.request, fallbackToWasm(msg.message));
+      startSynthesis(job.request);
+      return;
     }
     activeJob = null;
-    if (msg.evt === "error") job.reject(new Error(msg.message));
-    else job.resolve(msg);
-  }
+    job.reject(new Error(msg.message));
+  },
+};
+
+function finishJob(job, msg) {
+  activeJob = null;
+  job.resolve(msg);
 }
 
-// Resolves once this book's job finishes (or is cancelled); UI updates for
-// its events happen as a side effect of onSynthesisEvent above, whether the
-// job actually ran in the worker or, for WebGPU, right here (see below).
-// sections and settings are kept on the job (not just spread into the
-// postMessage) so a WebGPU failure can be retried verbatim on a fresh
-// worker — see fallbackToWasm and the "error" handling in onSynthesisEvent
-// above.
-async function runGenerateJob(sections, settings, bookMeta) {
-  const jobId = ++jobSeq;
-  // WebGPU runs on the main thread rather than in the worker whenever it
-  // can — see the comment above the "Synthesis" section for why — so this
-  // has to know before dispatching, not after: ensureModel()'s own check
-  // happens too late to decide *where* to run, only what to do once running
-  // somewhere. WASM never reaches this branch; it always goes to the worker.
-  const useMainThread = settings.device === "webgpu" && await webgpuUsableHere();
+function onSynthesisEvent(msg) {
+  if (SYNTHESIS_EVENTS[msg.evt]) SYNTHESIS_EVENTS[msg.evt](msg);
+  else if (activeJob && msg.jobId === activeJob.request.jobId) JOB_EVENTS[msg.evt](activeJob, msg);
+}
+
+// Resolves once this book is finished or cancelled. The request is kept on the
+// job so that it can be sent again if WebGPU turns out not to work.
+function runGenerateJob(request, book) {
   return new Promise((resolve, reject) => {
-    activeJob = {
-      jobId, resolve, reject,
-      bookLabel: bookMeta.bookLabel, bookIndex: bookMeta.bookIndex, bookCount: bookMeta.bookCount,
-      flatPrefix: bookMeta.flatPrefix, zipPrefix: bookMeta.zipPrefix,
-      docTitle: settings.docTitle, ext: settings.format,
-      sections, settings,
-    };
-    if (useMainThread) runGenerateInline(jobId, sections, settings, mainThreadState, onSynthesisEvent);
-    else getWorker().postMessage({ cmd: "generate", jobId, sections, ...settings });
+    activeJob = { request: { cmd: "generate", jobId: ++jobSeq, ...request }, book, resolve, reject };
+    startSynthesis(activeJob.request);
   });
 }
 
+function previewRequest(backend) {
+  return {
+    cmd: "preview", text: "This is what your audiobook will sound like.",
+    voice: els.voice.value, speed: currentSpeed(), ...backend,
+  };
+}
+
 els.previewVoice.addEventListener("click", async () => {
-  if (activeJob || previewInFlight) return; // one job at a time; wait rather than interleave with it
-  els.fatal.classList.add("hidden");
+  if (busy.generating || busy.previewing) return;
+  setBusy("previewing", true);
+  clearFatal();
   keepModelStorage();
-  const sample = "This is what your audiobook will sound like.";
-  previewInFlight = true;
-  els.previewVoice.disabled = true;
-  els.previewVoice.textContent = "Loading…";
-  const device = pickDevice();
-  const dtype = pickDtype(device);
-  if (device === "webgpu" && await webgpuUsableHere()) {
-    runPreviewInline({ text: sample, voice: els.voice.value, speed: +els.speed.value || 1, device, dtype }, mainThreadState, onSynthesisEvent);
-  } else {
-    getWorker().postMessage({ cmd: "preview", text: sample, voice: els.voice.value, speed: +els.speed.value || 1, device, dtype });
-  }
+  startSynthesis(previewRequest(await pickBackend()));
 });
 
-async function generate() {
-  cancelled = false;
-  els.fatal.classList.add("hidden");
-  keepModelStorage();
-  els.go.disabled = true;
-  els.previewVoice.disabled = true; // one job at a time, worker or main thread
-  els.cancel.classList.remove("hidden");
+let resultsName = "audiobook"; // what the .zip of the listed tracks is called
+
+function clearResults() {
   els.results.classList.add("hidden");
   els.tracks.innerHTML = "";
   for (const u of objectUrls.splice(0)) URL.revokeObjectURL(u);
-  trackFiles.length = 0;
+  zipFiles.length = 0;
+  els.dlZip.textContent = "Download as .zip";
+}
 
-  const books = queue.length >= 2
+function addBookDivider(text) {
+  const h = document.createElement("h3");
+  h.className = "book-divider";
+  h.textContent = text;
+  els.tracks.appendChild(h);
+  els.results.classList.remove("hidden");
+}
+
+// One book at a time, each through runGenerateJob, so the loaded model carries
+// over from one to the next.
+async function generate() {
+  if (busy.generating || busy.previewing || busy.reading) return;
+  clearFatal();
+  const batch = queue.length >= 2;
+  const books = batch
     ? queue.filter(q => q.status === "ready")
-    : [{ title: docTitle, markdown: els.md.value }];
+    : [{ title: queue.length ? queue[0].title : docTitle, markdown: els.md.value }];
+  if (!books.length) { fatal("Nothing in the queue is ready to generate yet."); return; }
 
-  if (!books.length) {
-    fatal("Nothing in the queue is ready to generate yet.");
-    els.go.disabled = false;
-    els.cancel.classList.add("hidden");
-    return;
-  }
-  if (queue.length >= 2 && books.length < queue.length) {
-    log(`Skipping ${queue.length - books.length} item(s) still converting or in error.`);
-  }
-
+  cancelled = false;
+  setBusy("generating", true);
+  keepModelStorage();
+  clearResults();
+  const several = books.length > 1;
   const opts = currentOpts();
-  const voice = els.voice.value;
-  const speed = +els.speed.value || 1;
-  const fmt = els.format.value;
-  // Not const: a device that rejects the model (see fallbackToWasm and the
-  // "error" handling in onSynthesisEvent) is swapped out after the first book
-  // finishes, so a batch's remaining books go straight to the working device
-  // instead of repeating the same failed load and fallback on every one.
-  let device = pickDevice();
-  let dtype = pickDtype(device);
+  const settings = { voice: els.voice.value, speed: currentSpeed(), format: els.format.value, maxFileSeconds: maxFileSeconds() };
+  const splitLevel = +els.split.value;
   const t0 = performance.now();
-  let lastDevice = device; // updated below from what actually ran, which can differ (see deviceFallback)
+  let generated = 0, tooLong = false;
 
   try {
-    for (let bi = 0; bi < books.length; bi++) {
-      if (cancelled) break;
-      const { body, title: fmTitle } = stripFrontMatter(books[bi].markdown);
-      const bookTitle = fmTitle ? slugify(fmTitle, books[bi].title) : books[bi].title;
-      const tokens = tokenizeMarkdown(body);
-      const sections = sectionsWithText(tokens, +els.split.value, opts)
-        .map(s => ({ title: s.title, text: capLongRuns(s.text) }));
+    let backend = await pickBackend();
+    for (let i = 0; i < books.length && !cancelled; i++) {
+      const { body, title } = stripFrontMatter(books[i].markdown);
+      const docTitle = title ? slugify(title, books[i].title) : books[i].title;
+      const chapters = groupChapters(sectionsWithText(tokenizeMarkdown(body), splitLevel, opts))
+        .map(c => ({ title: c.title, pieces: c.pieces.map(text => capLongRuns(text)) }));
+      if (!chapters.length) continue;
 
-      if (!sections.length) { log(`Skipping "${bookTitle}" — no readable text.`); continue; }
-
-      if (books.length > 1) {
-        const h = document.createElement("h3");
-        h.className = "book-divider";
-        h.textContent = `Book ${bi + 1} of ${books.length}: ${bookTitle}`;
-        els.tracks.appendChild(h);
-        els.results.classList.remove("hidden");
-      }
-
-      const bookSlug = slugify(bookTitle, "book-" + (bi + 1));
-      const result = await runGenerateJob(sections, { voice, speed, format: fmt, device, dtype, docTitle: bookTitle }, {
-        bookLabel: books.length > 1 ? `Book ${bi + 1}/${books.length} — ` : "",
-        bookIndex: bi, bookCount: books.length,
-        flatPrefix: books.length > 1 ? `${bookSlug}-` : "",
-        zipPrefix: books.length > 1 ? `${bookSlug}/` : "",
+      resultsName = batch ? "audiobooks" : docTitle;
+      if (several) addBookDivider(`Book ${i + 1} of ${books.length}: ${docTitle}`);
+      const result = await runGenerateJob({ ...settings, ...backend, docTitle, chapters }, {
+        index: i, count: books.length,
+        label: several ? `Book ${i + 1}/${books.length} — ` : "",
+        flatPrefix: several ? `${docTitle}-` : "",
+        zipPrefix: several ? `${docTitle}/` : "",
       });
-      // The worker (or main-thread run) may have silently fallen back off
-      // WebGPU (see the deviceFallback log line) — report what it actually
-      // ran on, not what was requested, so this line never claims a device
-      // it didn't use, and carry it forward so a batch's remaining books go
-      // straight to the working device instead of repeating the same
-      // failed load and fallback on every one.
-      if (result?.device) { device = result.device; dtype = result.dtype || dtype; lastDevice = result.device; }
-      if (cancelled) break;
+      if (result.evt !== "done") break;
+      generated++;
+      tooLong ||= result.volumes !== 1;
+      // What it really ran on, so that after a fallback the rest of a batch
+      // goes straight to the device and precision that work.
+      backend = { device: result.device, dtype: result.dtype };
     }
 
-    if (cancelled) { log("Cancelled."); progress(null); return; }
-
-    const elapsed = (performance.now() - t0) / 1000;
-    log(`Done — ${books.length > 1 ? books.length + " books" : "audiobook"} generated in ` +
-        `${elapsed.toFixed(1)}s on ${lastDevice}.`);
-    progress(null);
+    const skipped = (batch ? queue.length : 1) - generated;
+    if (cancelled) log("Cancelled.");
+    else if (!generated) log("Nothing was generated — there is no readable text.");
+    else {
+      log(`Done — ${generated > 1 ? generated + " books" : "audiobook"} generated in ` +
+        `${((performance.now() - t0) / 1000).toFixed(1)}s on ${backend.device}.` +
+        (skipped > 0 ? ` Skipped ${skipped} that had no readable text or wasn't ready.` : "") +
+        (tooLong ? ` Longer than ${settings.maxFileSeconds / 3600} h (Max file length), so there is no single complete file.` : ""));
+    }
   } catch (e) {
     console.error(e);
     fatal(e.message || String(e));
     log("");
-    progress(null);
   } finally {
-    els.go.disabled = false;
-    els.previewVoice.disabled = false;
-    els.cancel.classList.add("hidden");
+    progress(null);
+    setBusy("generating", false);
+    refreshCacheStatus();
   }
 }
 
 els.go.addEventListener("click", generate);
 els.cancel.addEventListener("click", () => {
   cancelled = true;
-  mainThreadState.cancelled = true; // in case the active/last job ran here rather than in the worker
-  if (worker) worker.postMessage({ cmd: "cancel" });
+  cancelSynthesis();
   log("Cancelling…");
 });
 els.dlAll.addEventListener("click", () => {
@@ -3900,31 +3969,32 @@ els.dlAll.addEventListener("click", () => {
 // slugify to the same thing, and a zip with two identical entry names is
 // not something most unzip tools recover gracefully from.
 function uniqueZipNames(files) {
-  const seen = new Map();
-  return files.map(f => {
-    const n = seen.get(f.name) || 0;
-    seen.set(f.name, n + 1);
-    if (!n) return f.name;
-    const dot = f.name.lastIndexOf(".");
-    return dot < 0 ? `${f.name}-${n}` : `${f.name.slice(0, dot)}-${n}${f.name.slice(dot)}`;
+  const used = new Set();
+  return files.map(({ name }) => {
+    const dot = name.lastIndexOf(".");
+    const [stem, ext] = dot < 0 ? [name, ""] : [name.slice(0, dot), name.slice(dot)];
+    let unique = name;
+    for (let n = 1; used.has(unique); n++) unique = `${stem}-${n}${ext}`;
+    used.add(unique);
+    return unique;
   });
 }
 
 els.dlZip.addEventListener("click", async () => {
-  if (!trackFiles.length) return;
+  if (!zipFiles.length) return;
   const prevText = els.dlZip.textContent;
   els.dlZip.disabled = true;
   els.dlZip.textContent = "Zipping…";
   try {
-    const names = uniqueZipNames(trackFiles);
+    const names = uniqueZipNames(zipFiles);
     const entries = await Promise.all(
-      trackFiles.map((f, i) => blobToZipEntry(names[i], f.blob))
+      zipFiles.map((f, i) => blobToZipEntry(names[i], f.blob))
     );
     const zip = createZip(entries);
     const url = URL.createObjectURL(zip);
     const a = document.createElement("a");
     a.href = url;
-    a.download = queue.length >= 2 ? "audiobooks.zip" : `${docTitle}.zip`;
+    a.download = `${resultsName}.zip`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -3959,7 +4029,7 @@ window.ZAB = {
   stripFrontMatter, tokenizeMarkdown, inlineToSpeech, tokensToSpeech,
   splitSections, mdToSpeech, slugify, decodeEntities, capLongRuns, MAX_RUN,
   MIN_SECTION_WORDS, wordCount, mergeShortSections, sectionsWithText,
-  WORDS_PER_MINUTE, splitLongSections,
+  WORDS_PER_MINUTE, splitLongSections, groupChapters, packBySeconds,
   makeModelCache, installModelCache, assetBytes, assetUrl, importAsset,
   pdfPagesToMarkdown, pdfExtractPages, pdfToMarkdown, looksScanned,
   isPrivateUse, codeRuns, digitPlan, decodePages, glyphShiftPlan, applyGlyphShift, looksLetterspaced, rejoinSpacedText,
@@ -3968,7 +4038,7 @@ window.ZAB = {
   pagePitch, furnitureCandidates,
   encodeWav, encodeMp3, toPcm16, concatFloat32, SAMPLE_RATE,
   crc32, dosDateTime, createZip, uniqueZipNames, blobToZipEntry, addTrack,
-  buildM4bBytes, encodeM4b,
+  encodeM4b, runGenerate,
   htmlDocToMarkdown, epubFilesToMarkdown,
   estimateBytes,
 };

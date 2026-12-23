@@ -25,12 +25,12 @@ The first release.
 - **Cancel** and **Preview** always respond, and a run that can't use the graphics card
   switches to the processor for the rest of a batch.
 - Updating the app no longer deletes the saved voice.
+- Numbers such as 2.5 and $4.50 are read whole, not cut at the decimal point.
 - A line ending in a colon is read with a clean pause, and apostrophes no longer
   leave a gap in file names.
 
 **Known limits**
 
 - Two-column PDFs come out scrambled, and scanned PDFs have no text to read.
-- Decimals such as 2.5 can be split at the point and read as two sentences.
 - Reading a PDF or an EPUB needs internet each time, for the reader itself.
 - WAV and M4B are uncompressed, about 173 MB per hour.

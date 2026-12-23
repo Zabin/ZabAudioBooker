@@ -261,6 +261,32 @@ step({
 });
 
 step({
+  id: "md-edges", title: "Markdown that is easy to misread",
+  why: "Automated: each line is a construct that was once read out wrongly, with the exact text it should produce.",
+  kind: "auto",
+  run: async () => {
+    const cases = [
+      ["## C#\n\nText.", "C#.\n\nText.", "a # that belongs to the heading's own text"],
+      ["Title\n===\n\nBody", "Title.\n\nBody.", "an underlined heading"],
+      ["See [Foo](https://example.com/Foo_(bar)).", "See Foo.", "brackets inside a link's address"],
+      ["See [the docs][1].\n\n[1]: https://example.com \"Docs\"", "See the docs.", "a reference link's definition"],
+      ["**bold *it* more** end", "bold it more end.", "nested emphasis"],
+      ["2 * 3 * 4 is 24.", "2 * 3 * 4 is 24.", "asterisks that are not emphasis"],
+      ["1. First\n   - sub\n2. Second", "1. First.\n\nsub.\n\n2. Second.", "numbering that carries on after a nested list"],
+      ["It ended in\n1984. The year was cold.", "It ended in 1984. The year was cold.", "a line that happens to start with a number"],
+      ["1. Run:\n\n    ```bash\n    npm install\n    ```\n\n2. Done", "1. Run.\n\n2. Done.", "a code block inside a list item"],
+      ["```inline``` code first\n\nNext.", "inline code first.\n\nNext.", "a line starting with inline code"],
+      ["He said \u201cgo.\u201d", "He said \u201cgo.\u201d", "a sentence that already ends inside a curly quote"],
+      ["Totals:\n| a | b |\n|---|---|\n| 1 | x \\| y |", "Totals.\n\na: 1, b: x | y.", "a table right after a paragraph"],
+      ["- [ ] todo\n- [x] done", "todo. done.", "a task list"],
+      ["a &#99999999; b", "a b.", "an entity that names no character"],
+    ];
+    for (const [md, want, what] of cases) assertEqual(appWin.ZAB.mdToSpeech(md, { numberLists: true }), want, what);
+    return `${cases.length} constructs all read as expected.`;
+  },
+});
+
+step({
   id: "chapters", title: "Chapter splitting and short-section merging",
   why: "Automated: section count and titles are deterministic given the heading level.",
   kind: "auto",
@@ -333,6 +359,31 @@ step({
     assertMatch(markdown, /Content from the EPUB chapter\./, "chapter body should be present");
     assertTrue(!markdown.includes("advertisement"), "a linear=\"no\" spine item should be skipped");
     return "Spine order, non-linear skip, and toc-sourced chapter title all correct.";
+  },
+});
+
+step({
+  id: "epub-blocks", title: "No text is lost from an EPUB chapter's markup",
+  why: "Automated: small chapters in the forms real books use, each of which once lost some or all of its words.",
+  kind: "auto",
+  run: async () => {
+    const enc = new TextEncoder();
+    const speak = (body, head = "<title>t</title>") => appWin.ZAB.mdToSpeech(appWin.ZAB.epubFilesToMarkdown({
+      "META-INF/container.xml": enc.encode(`<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="c.opf"/></rootfiles></container>`),
+      "c.opf": enc.encode(`<opf:package xmlns:opf="http://www.idpf.org/2007/opf"><opf:manifest><opf:item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></opf:manifest><opf:spine><opf:itemref idref="a"/></opf:spine></opf:package>`),
+      "a.xhtml": enc.encode(`<html xmlns="http://www.w3.org/1999/xhtml"><head>${head}</head><body>${body}</body></html>`),
+    }).markdown, { numberLists: true });
+    const cases = [
+      ["<ul><li><p>Alpha</p></li><li><p>Beta</p></li></ul>", "Alpha. Beta.", "paragraphs inside list items"],
+      ["<ol><li>One<ul><li>Sub</li></ul></li><li>Two</li></ol>", "1. One.\n\nSub.\n\n2. Two.", "a list inside a list"],
+      ["<table><tr><th><p>Name</p></th><th>Uses</th></tr><tr><td><p>Oil</p></td><td><ul><li>Lamp</li></ul></td></tr></table>", "Name: Oil, Uses: Lamp.", "paragraphs and lists inside table cells"],
+      ["<div>Loose<p>Paragraph</p>tail</div>", "Loose.\n\nParagraph.\n\ntail.", "loose text beside a paragraph"],
+      ["<h1>Chapter 1<br/>The Start</h1><p>Body</p>", "Chapter 1 The Start.\n\nBody.", "a line break in a heading"],
+      ["<p>a <b></b>word, <i>Emma </i>said</p>", "a word, Emma said.", "empty and loosely spaced emphasis"],
+    ];
+    for (const [html, want, what] of cases) assertEqual(speak(html), want, what);
+    assertEqual(speak("<p>All of it</p>", "<title/>"), "All of it.", "a self-closed <title/> should not swallow the chapter");
+    return `${cases.length + 1} forms of markup converted with every word kept.`;
   },
 });
 
@@ -436,6 +487,9 @@ step({
     const blob = appWin.ZAB.encodeWav(audio, 24000);
     assertEqual(blob.type, "audio/wav", "mime type");
     assertEqual(blob.size, 44 + n * 2, "44-byte header + 16-bit mono PCM");
+    const joined = new Uint8Array(await appWin.ZAB.encodeWav([audio.subarray(0, 1000), audio.subarray(1000)], 24000).arrayBuffer());
+    const whole = new Uint8Array(await blob.arrayBuffer());
+    assertTrue(joined.length === whole.length && joined.every((b, i) => b === whole[i]), "audio handed over in pieces should give the same file");
     return `Produced a ${blob.size}-byte WAV blob with the expected header + PCM size.`;
   },
 });
@@ -497,7 +551,67 @@ step({
     for (let i = bytes.length - 22; i >= 0; i--) { if (dv.getUint32(i, true) === eocdSig) { found = i; break; } }
     assertTrue(found >= 0, "should contain an end-of-central-directory record");
     assertEqual(dv.getUint16(found + 10, true), 2, "should record 2 entries");
+    assertEqual(appWin.ZAB.uniqueZipNames([{ name: "a.mp3" }, { name: "a.mp3" }, { name: "a-1.mp3" }]).join(), "a.mp3,a-1.mp3,a-1-1.mp3",
+      "clashing names should all end up different");
     return `${bytes.length}-byte zip with a valid end-of-central-directory record listing 2 entries.`;
+  },
+});
+
+step({
+  id: "files", title: "A book comes out as the right set of files",
+  why: "Automated: the real job runner, with a stand-in voice that says one second per word, so every length is known.",
+  kind: "auto",
+  run: async () => {
+    const { runGenerate, groupChapters, sectionsWithText, tokenizeMarkdown } = appWin.ZAB;
+    let blobs = [];
+    const make = async (chapters, { format = "wav", max = 0 } = {}) => {
+      const state = {
+        ttsKey: "wasm|q8", cancelled: false,
+        TextSplitterStream: class { push(t) { this.text = t; } close() {} },
+        tts: { async *stream(s) { await null; for (const _ of s.text.split(" ")) yield { audio: { audio: new Float32Array(24000).fill(0.1) } }; } },
+      };
+      const out = [];
+      blobs = [];
+      await runGenerate({ jobId: 1, chapters, voice: "v", speed: 1, format, device: "wasm", dtype: "q8", docTitle: "book", maxFileSeconds: max },
+        state, m => {
+          if (m.evt === "error") throw new Error(m.message);
+          if (m.evt === "chapterDone") out.push(`${m.label}${m.part ? "." + m.part : ""}=${m.seconds}`);
+          if (m.evt === "bookDone") {
+            assertEqual(m.hasChapterFiles, out.some(x => !/^(book|vol)/.test(x)), "whether the zip should leave the complete book out");
+            out.push(`${m.volume ? "vol" + m.volume : "book"}=${m.seconds}`);
+            blobs.push(m.blob);
+          }
+        });
+      return out.join(" ");
+    };
+    const ch = (title, ...words) => ({ title, pieces: words.map(n => Array(n).fill("w").join(" ")) });
+
+    assertEqual(await make([ch("A", 2, 2, 1), ch("B", 3)]), "A=5 B=3 book=8", "a chapter made in pieces should be one file");
+    assertEqual(await make([ch("A", 2, 2)]), "book=4", "one chapter is just the complete book");
+    assertEqual(await make([ch("A", 3), ch("B", 3), ch("C", 3)], { max: 7 }), "A=3 B=3 C=3 vol1=6 vol2=3", "a long book should be cut into volumes between chapters");
+    assertEqual(await make([ch("A", 3), ch("B", 3)], { max: 6 }), "A=3 B=3 book=6", "a book of exactly the limit is not too long");
+    assertEqual(await make([ch("A", 5), ch("B", 5)], { max: 7 }), "A=5 B=5", "volumes of one chapter each would only repeat the chapters");
+    assertEqual(await make([2, 2, 2, 2, 2].map(n => ch("A", n)), { max: 8 }), "A=2 A=2 A=2 A=2 A=2 vol1=6 vol2=4", "volumes should be even, not a full one and a scrap");
+    assertEqual(await make([ch("A", 2), ch("B", 2), ch("C", 3, 3, 3, 3), ch("D", 2), ch("E", 2)], { max: 7 }),
+      "A=2 B=2 C.1=6 C.2=6 D=2 E=2 vol1=4 vol2=6 vol3=6 vol4=4", "a chapter too long for one file should be cut evenly between its pieces, without a volume running on from it into the next chapter");
+
+    // The same rules whatever the format. One chapter is a book without chapters.
+    for (const format of ["mp3", "wav", "m4b"]) {
+      assertEqual(await make([ch("A", 2, 2, 2, 2)], { max: 7, format }), "vol1=4 vol2=4", `a long ${format} without chapters should be volumes`);
+      const files = format === "m4b" ? "" : "A=3 B=3 C=3 D=3 ";
+      assertEqual(await make(["A", "B", "C", "D"].map(t => ch(t, 3)), { max: 7, format }), files + "vol1=6 vol2=6", `a long ${format} should be cut into volumes between chapters`);
+    }
+    // Still holding the M4B volumes: each has its own chapters, not all of the book's.
+    const inVolume = await Promise.all(blobs.map(async b => new TextDecoder("latin1").decode((await b.arrayBuffer()).slice(-6))));
+    assertEqual(inVolume.join("|"), "\0\x01A\0\x01B|\0\x01C\0\x01D", "chapter markers in each M4B volume");
+    assertEqual(await make([ch("A", 2, 2), ch("B", 3)], { format: "m4b" }), "book=7", "an M4B has its chapters inside, so no chapter files");
+    assertEqual(await make([ch("A", 5), ch("B", 5)], { max: 7, format: "m4b" }), "vol1=5 vol2=5", "and so needs its volumes even at one chapter each");
+
+    const words = Array.from({ length: 12 }, () => "Ten words are in this one short sentence right here.").join("\n\n");
+    const chapters = groupChapters(sectionsWithText(tokenizeMarkdown(`## One\n\n${words}\n\n## Two\n\n${words}`), 2, { maxChunkWords: 50 }));
+    assertEqual(chapters.map(c => c.title).join(), "One,Two", "pieces should be grouped back under their own chapter, without a number in the title");
+    assertTrue(chapters.every(c => c.pieces.length > 1), "while still being generated in several pieces");
+    return "Pieces join into chapters, long books into volumes, and nothing is saved twice.";
   },
 });
 
@@ -816,7 +930,7 @@ const NOT_AUTOMATED = [
     why: "This page can't unplug your Wi-Fi for you. See TESTING.md, section 6." },
   { title: "Whether the browser's install prompt appears",
     why: "Install prompts are heuristic and vendor-specific; triggering one programmatically isn't reliable. See TESTING.md, section 10." },
-  { title: "WebGPU actually engaging inside the Worker vs. silently falling back to WASM",
+  { title: "WebGPU actually running the model, rather than falling back to WASM",
     why: "Detectable in principle, but telling \"used WebGPU\" from \"fell back and still worked\" reliably needs a real GPU across several browsers, not just this machine." },
   { title: "A real, long (30+ minute) book completing without the tab dying",
     why: "Needs a real long document and real time elapsed — this test uses short synthetic samples on purpose, to stay fast." },

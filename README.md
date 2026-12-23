@@ -1,48 +1,64 @@
-# ZabAudioBooker
+# <img src="icon.svg" alt="" width="34" align="top"> ZabAudioBooker
 
-Turn a Markdown file, an EPUB or a PDF into a chaptered audiobook, entirely in
-your browser. Powered by [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)
-(82M parameters, Apache-2.0), which runs client-side through ONNX Runtime Web —
-your document never leaves the machine.
+Turn Markdown, an EPUB or a PDF into a chaptered audiobook, entirely in your
+browser. Nothing is installed, nothing is uploaded, and there is no account or
+API key. The voice is [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), a
+small open model that runs on your own machine.
 
-One file: **`zabaudiobooker.html`**. Open it in a browser. No install, no build
-step, no `npm install`, no API key, no account. (Three small companion files —
-`zabaudiobooker.webmanifest`, `sw.js`, `icon.svg` — let a served copy be
-installed as an app; see [Installing as an app](#installing-as-an-app) below.
-None of them are needed to just open and use the page.)
+**🔊 [Listen to a sample](docs/sample.mp3)**: a chapter of
+[docs/sample-book.md](docs/sample-book.md), exactly as the app made it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/main-dark.png">
+  <img src="docs/images/main-light.png" alt="The app with a sample book loaded: a drop zone and text box at the top, and voice, speed, format and chapter settings below" width="760">
+</picture>
+
+## Quick start
+
+1. **Get it.** Download the project (green **Code** button, **Download ZIP**) and
+   unzip it.
+2. **Open `zabaudiobooker.html`** in Chrome or Edge. Double-clicking works.
+3. **Drop in a file**, or [the sample book](docs/sample-book.md), and click
+   **Generate audiobook**. The first run downloads the voice (115 to 350 MB,
+   depending on your hardware); after that it works without internet.
 
 New to any of this? **[MANUAL.md](MANUAL.md)** walks through it step by step.
-**[TESTING.md](TESTING.md)** is a checklist for trying it out and reporting
-what breaks — or run **[selftest.html](selftest.html)** for a one-click
-automated smoke test of the same app that only pauses to ask you something
-when it genuinely needs a human ear or a real player.
 
-## Features
+## What you get
 
-- Markdown, EPUB and PDF in, MP3, WAV or M4B out — one file per chapter plus a combined file.
-- Drop several documents at once to queue up a batch and generate them unattended.
-- Runs on your own machine; nothing is uploaded. WASM/CPU synthesis runs on a
-  background thread, so the page stays responsive while a long book is
-  generating; WebGPU synthesis runs directly, since it's fast enough that a
-  brief pause is a fair trade for it (see Performance below).
-- WebGPU when the browser exposes it, WASM on the CPU otherwise.
-- Understands Markdown structure rather than reading the punctuation aloud.
-- Multilingual voices: English (US/GB), Spanish, French, Italian, Portuguese (BR), Hindi, Japanese, Mandarin.
-- Adjustable speech speed and a large library of bundled voices — preview any
-  voice with a short sample before committing to a full run.
-- Your voice, format, speed and other Section 2 settings are remembered
-  between visits (in the browser's own storage; nothing is sent anywhere).
-- Live progress with a real-time-factor (RTF) readout, an estimated output
-  size before you generate anything, and cancellable long runs.
-- Installable as an offline app once served over `http(s)` — see below.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/result-dark.png">
+  <img src="docs/images/result-light.png" alt="The results: the complete book and one file per chapter, each with a player and a download link" width="760">
+</picture>
+
+One file per chapter plus the complete book, each with a player. Download them one
+by one, or the chapters together as a `.zip`.
+
+- **Reads** Markdown, EPUB and PDF. **Writes** MP3, WAV, or M4B with chapter
+  markers built in.
+- **Understands structure** instead of reading punctuation aloud: links are read as
+  their text, tables as "column: value", and code is skipped. You can check the
+  exact words before you start.
+- **28 English voices**, American and British, with a preview button and adjustable
+  speed. (The Kokoro model has other languages too, but the `kokoro-js` package
+  this runs on only speaks English.)
+- **Batches:** drop several documents and leave it running.
+- **Long books** are split into volumes of similar length, cut between chapters.
+- **Uses your graphics card** through WebGPU where the browser allows it, and the
+  processor otherwise.
+- **Remembers your settings**, shows live progress and an estimated size up front,
+  and long runs can be cancelled.
+- **Installable** as an offline app once served over `http(s)`; see
+  [below](#installing-as-an-app).
 
 ## Getting started
 
-```bash
-# Just open it
-xdg-open zabaudiobooker.html        # macOS: open, Windows: start
+The whole app is one file, `zabaudiobooker.html`, with no build step. Opening it
+from disk is enough. Serving the folder is the more portable route across browsers,
+and is needed to install it as an app or to run the
+[self-test](selftest.html):
 
-# Or serve it, which is the more portable route across browsers
+```bash
 npx serve .                         # or: python3 -m http.server 8000
 # then visit the URL it prints, e.g. http://localhost:8000/zabaudiobooker.html
 ```
@@ -51,38 +67,36 @@ The first run downloads two things and saves both in your browser: the model
 weights from Hugging Face (roughly 90 MB at `q8`, up to about 330 MB at `fp32`),
 and the speech engine from jsDelivr (about 24 MB: the kokoro-js module, the ONNX
 runtime's 21 MB WebAssembly binary, and the MP3 encoder). After that nothing is
-downloaded again and generating needs no internet.
+downloaded again and generating needs no internet. The one exception is a voice
+you haven't used before: each is a 0.5 MB file of its own, fetched and saved the
+first time you pick it.
 
-The engine matters as much as the model. An earlier version saved only the
-model, so a run with the model already on disk still tried to fetch kokoro-js
-from the CDN and failed offline with "Could not load kokoro-js from the CDN" —
-the browser's own HTTP cache doesn't promise to keep CDN files, and the runtime
-alone is 21 MB. The page now keeps the engine in the same store as the model
-(Cache Storage, or IndexedDB where that isn't allowed), which — unlike a service
-worker — also works when the file is opened by double-click. It loads
-kokoro-js from the package's own single-file browser build
-(`dist/kokoro.web.js`) rather than jsDelivr's `+esm` bundling, which is a graph
-of several modules resolved to whatever is newest and can't be saved and
-reloaded; the old route remains as a fallback, and the page warns you if it ever
-has to use it, because that route can't work offline. The ONNX runtime is the
-same build either way (`1.22.0-dev.20250409`); only transformers.js's own
-wrapper differs (3.5.1 baked into that file, versus the newest 3.x).
+The line under **Generate** shows whether the model *and* the engine are saved on
+this device ("works without internet"), warns if your browser won't keep them, and
+has a **Clear saved files** button. Nothing can be kept in a private window that is
+closed afterwards.
 
-How they are saved is worth knowing, because it can fail quietly. The model
-library keeps them in Cache Storage but treats that as best-effort: if the
-browser refuses to open it (some `file://` pages, private windows, iframes) it
-carries on uncached without a word, and a cache hit looks identical to a
-download in the progress text — so the model can silently re-download on every
-run. The page therefore wraps that cache itself: it uses Cache Storage when it
-really works, falls back to IndexedDB when it doesn't, and says what happened.
-The line under **Generate** shows whether the model *and* engine are saved on
-this device ("works without internet"), warns if your browser won't keep them,
-and has a **Clear saved files** button; the progress text says "from this
-device's saved copy" or "Downloading … (first run only)". It also asks the
-browser for persistent storage so the copy isn't evicted when disk space runs
-low. Nothing can be kept in a private window that
-is closed afterwards — that is the browser discarding it, not something a page
-can prevent.
+<details>
+<summary>How the files are saved, and why the page does it itself</summary>
+
+The page keeps the engine in the same store as the model (Cache Storage, or
+IndexedDB where that isn't allowed), because the browser's own HTTP cache doesn't
+promise to keep CDN files. Unlike a service worker, this also works when the file is
+opened by double-click. It loads kokoro-js from the package's own single-file
+browser build (`dist/kokoro.web.js`) rather than jsDelivr's `+esm` bundling, which
+is a graph of several modules resolved to whatever is newest and can't be saved and
+reloaded. The old route remains as a fallback, and the page warns you if it ever has
+to use it, because that route can't work offline.
+
+The model library also saves to Cache Storage, but treats that as best-effort: if
+the browser refuses to open it (some `file://` pages, private windows, iframes) it
+carries on uncached without a word, and a cache hit looks identical to a download in
+the progress text. The page therefore wraps that cache itself, falls back to
+IndexedDB when it doesn't work, and says what happened: "from this device's saved
+copy" or "Downloading … (first run only)". It also asks the browser for persistent
+storage, so the copy isn't evicted when disk space runs low.
+
+</details>
 
 Use Chrome or Edge if you have the choice — they have the best support for what
 this relies on. Safari and Firefox may work but are less tested.
@@ -144,7 +158,13 @@ Introduction"; here the document is parsed into blocks first:
 | Bare URLs, footnotes (marker and definition), YAML front matter, HTML tags, emoji | Removed |
 
 Use the *Preview the text that will be spoken* panel to see exactly what the
-model will receive before you commit to a long run.
+model will receive before you commit to a long run. This is the sample book's
+second chapter, which has a numbered list, a link and a table in it:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/spoken-dark.png">
+  <img src="docs/images/spoken-light.png" alt="The spoken text of a chapter: the list is numbered, the link is just its text, and each table row is read as column, colon, value" width="760">
+</picture>
 
 ## EPUBs
 
@@ -256,26 +276,43 @@ PCM and runs about 170 MB per hour, so prefer MP3 for anything long.
 
 **Max chunk length** caps how long any single piece handed to the model can
 be, independent of chapter splitting — a chapter (or, with "Don't split," the
-whole book) estimated to run past this many minutes is cut further into
-numbered parts ("Chapter 3 (1/2)", "Chapter 3 (2/2)") so no one synthesis call
-gets large enough to make the worker sit there with no progress for a long
-stretch. Cuts land on a paragraph break wherever one exists; only a single
-paragraph that alone exceeds the limit falls back to a sentence break. Set it
-to 0 to turn the cap off. Defaults to 10 minutes, and — like the other
-settings — it's remembered between visits.
+whole book) estimated to run past this many minutes is generated in several
+pieces, so no one synthesis call gets large enough to make the worker sit there
+with no progress for a long stretch. Cuts land on a paragraph break wherever one
+exists; only a single paragraph that alone exceeds the limit falls back to a
+sentence break. The pieces are joined again before saving, so this never changes
+which files you get. Set it to 0 to turn the cap off. Defaults to 10 minutes,
+and — like the other settings — it's remembered between visits.
 
-**M4B** produces a single file with real, seekable chapter markers built in —
+**Max file length** keeps a long book from becoming one enormous file: ten hours
+would be 576 MB as MP3, and three times that as WAV or M4B. It works the same for
+all three formats:
+
+- A book longer than this is saved as volumes ("Volume 1 of 5") instead of one
+  complete file: as few as will do, and as even in length as the chapters allow.
+- Volumes are cut between chapters. Only a chapter that is over the limit by
+  itself is cut inside, at a paragraph where possible, and both its own file and
+  the volumes then come in parts.
+- If no two chapters fit in a volume together you get just the chapter files,
+  since the volumes would be the same files again.
+
+Defaults to 2 hours; 0 means no limit.
+
+**M4B** produces a single file (or volumes, for a long book) with real, seekable chapter markers built in —
 the format most audiobook and podcast apps expect — instead of a folder of
 separate tracks. The trade-off: there's no AAC encoder here, so an M4B is
 uncompressed 16-bit PCM under the hood, the same size as WAV. Pick it when
 having one file with chapters matters more than file size; pick MP3 when size
 matters more. Because the whole point of M4B is chapters embedded in one
-file, it never produces separate per-chapter files the way MP3/WAV do — only
-the combined file.
+file, it never produces separate per-chapter files the way MP3/WAV do. A volume
+has the markers of the chapters in it.
 
 Once generation finishes, **Download every file** fires off a browser
-download for each track in turn, and **Download all as .zip** bundles all
-of them — the combined file and every chapter — into one `.zip` next to it.
+download for each track in turn. **Download chapters as .zip** bundles the
+chapter files into one `.zip`, without the complete book or its volumes, which
+are the same audio over again; for a book without chapter files (an M4B, or one
+that isn't split) the button says **Download as .zip**, and the complete book or
+its volumes are what goes in.
 The zip is written client-side with no library: the audio is already MP3,
 WAV or M4B, so there is nothing to gain from recompressing it, and a plain
 uncompressed (STORE) archive needs only a small amount of bookkeeping.
@@ -290,6 +327,11 @@ audio=42.3s  elapsed=2.1s  RTF=0.05x
 
 ### Batch mode
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/batch-dark.png">
+  <img src="docs/images/batch-light.png" alt="Three documents queued: a Markdown file, an EPUB and a PDF, each marked Ready" width="760">
+</picture>
+
 Drop (or pick) more than one file at once — any mix of `.md`, `.epub` and
 `.pdf` — and a queue appears above the text box instead of loading straight
 into it. Click a queued item to review or fix its converted text before
@@ -301,11 +343,11 @@ voice, speed and format are currently set in Section 2 for all of them. Each
 book's tracks appear under their own heading, and the already-loaded model
 carries over from one book to the next rather than reloading — only the
 first book in a run pays for the model download. **Download every file** and
-**Download all as .zip** cover the whole batch; the zip nests each book's
+the `.zip` button cover the whole batch; the zip nests each book's
 chapter files under their own folder.
 
-Drop a single file with nothing already queued and it behaves exactly as
-before — straight into the text box, no queue in sight.
+A single file with nothing already queued goes straight into the text box, with no
+queue.
 
 ## Performance
 
@@ -314,9 +356,10 @@ fraction of a minute of GPU time per minute of audio. WebGPU runs directly on
 the main thread precisely because it's this fast: the tab is briefly
 unresponsive while it works, rather than sitting in a background worker,
 which on some browsers can't get a WebGPU adapter even when the main thread
-can. On WASM/CPU expect roughly real-time on a modern laptop — slow enough
-that it runs in a background worker instead, keeping the tab responsive;
-this still works, just slowly.
+can. On WASM/CPU expect somewhere between real time and three times
+slower: a single server core took about 2.4 minutes for each minute of audio.
+That is slow enough that it runs in a background worker instead, keeping the
+tab responsive.
 
 ## Installing as an app
 
@@ -345,11 +388,21 @@ nothing in the service worker is needed for them.
 ├── icon.svg                  # app icon
 ├── MANUAL.md                 # step-by-step guide
 ├── TESTING.md                # test checklist and feedback template
+├── CHANGELOG.md              # what changed in each release
+├── docs/                     # sample book, sample audio, screenshots
 ├── README.md
+├── LICENSE
 └── .gitignore
 ```
 
+## Testing and feedback
+
+**[selftest.html](selftest.html)** is a one-click automated test of the app that only
+pauses when it needs a human ear or a real player. **[TESTING.md](TESTING.md)** is a
+checklist for trying it on real books, what has and hasn't been tested, and how to
+report what breaks.
+
 ## License
 
-The code in this repository is MIT-licensed. The Kokoro-82M weights it
+The code in this repository is [MIT-licensed](LICENSE). The Kokoro-82M weights it
 downloads are Apache-2.0 (see the Hugging Face model card for details).

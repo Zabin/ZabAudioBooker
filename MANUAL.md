@@ -68,7 +68,8 @@ You should see a page headed "ZabAudioBooker" with four numbered sections.
    see [Making several audiobooks at once](#making-several-audiobooks-at-once)
    below.
 
-   No Markdown file handy? Paste this in to try it out:
+   No Markdown file handy? Use `docs/sample-book.md` from the folder you
+   unzipped, or paste this in to try it out:
 
    ```
    # My First Audiobook
@@ -121,9 +122,11 @@ If instead you see a warning that the browser couldn't save something, it will
 download again every run — this usually means a private/incognito window, or a
 browser setting that blocks sites from storing data.
 
-One exception: reading a **PDF** or **EPUB** loads its reader from the internet
+Two exceptions. Reading a **PDF** or **EPUB** loads its reader from the internet
 each time it is first used, and that is not saved. So importing those needs
-internet; generating from text already in the box does not.
+internet; generating from text already in the box does not. And each **voice** is
+a small file (0.5 MB) of its own, saved the first time you use it — if you plan to
+be offline, click **▶ Preview** once on any voice you might want.
 
 Once the download finishes, synthesis begins. The status line shows how much
 audio has been produced, how long it has taken, and an "RTF" figure — that is
@@ -134,14 +137,16 @@ faster than real time. You can click **Cancel** at any point.
 
 **Section 4 — Result** appears with a player for each file:
 
-- **Complete book** — the whole document as one file.
+- **Complete book** — the whole document as one file. One longer than 2 hours
+  is cut into **volumes** instead (see **Max file length** below).
 - **One file per chapter** — numbered, e.g. `01-chapter-one.mp3`.
 
 Press play to listen in the page, or click **Download** to save. **Download
 every file** saves all of them at once (your browser may ask permission to
-download multiple files — say yes). **Download all as .zip** does the same
-thing but as one file, which is easier to move around or send to someone
-else — everything comes out into a single `.zip` you can open normally.
+download multiple files — say yes). **Download chapters as .zip** puts
+the chapter files into a single `.zip`, which is easier to move around or send to
+someone else. The complete book is left out of it, since it is the same audio
+again; download that separately if you want it.
 
 ---
 
@@ -162,7 +167,7 @@ With two or more queued, the **Generate audiobook** button changes to
 using whatever voice, speed and format you've set, one book after another —
 the model only downloads once, at the start, not once per book. Section 4
 lists each book's tracks under its own heading, and **Download every file** /
-**Download all as .zip** both cover everything in the batch.
+the `.zip` button both cover everything in the batch.
 
 ## Every setting explained
 
@@ -170,9 +175,10 @@ lists each book's tracks under its own heading, and **Download every file** /
 | --- | --- |
 | **Voice** | Which voice reads the text. The letters mean accent and gender: `af_` = American female, `am_` = American male, `bf_` = British female, `bm_` = British male. |
 | **Speed** | `1` is normal. `1.15` is a common audiobook speed. Below `0.8` or above `1.5` starts to sound unnatural. |
-| **Format** | **MP3** for anything long — an hour is about 60 MB. **WAV** is uncompressed and much bigger (about 170 MB per hour), only worth it if you plan to edit the audio. **M4B** is one file with chapters built in, the format most audiobook apps expect — but it's uncompressed too (same size as WAV), and it never makes separate chapter files, only the one combined book. |
+| **Format** | **MP3** for anything long — an hour is about 60 MB. **WAV** is uncompressed and much bigger (about 170 MB per hour), only worth it if you plan to edit the audio. **M4B** is one file with chapters built in, the format most audiobook apps expect — but it's uncompressed too (same size as WAV), and it never makes separate chapter files, only the combined book (or volumes of it, if it is long). |
 | **Split into chapters at** | Where to cut the book into separate files. `Heading 2 (##)` suits most documents. Choose *Don't split* for one single file. A heading with almost nothing after it — a title page, a bare section divider — is folded into the next real chapter automatically, so you don't end up with a pile of one- or two-second files. |
-| **Max chunk length (min)** | A further cap, independent of the chapter split above: any chapter estimated to run longer than this is cut into numbered parts so no single piece handed to the model gets too large. Generation on a very long chapter can otherwise sit for a long stretch with no visible progress. Default is 10 minutes; set to `0` to turn it off. |
+| **Max chunk length (min)** | A further cap, independent of the chapter split above: any chapter estimated to run longer than this is generated in several pieces so no single one gets too large. They are joined again afterwards, so you still get one file per chapter. Generation on a very long chapter can otherwise sit for a long stretch with no visible progress. Default is 10 minutes; set to `0` to turn it off. |
+| **Max file length (hours)** | A book longer than this is saved as several volumes of similar length, cut between chapters, instead of one very large file (an hour is about 58 MB as MP3, 173 MB as WAV or M4B). Default is 2 hours; `0` means always one file. |
 | **Device** | Leave on **Auto**. It uses your graphics card if your browser offers one, otherwise the processor. |
 | **Precision** | Leave on **Auto**. Lower precision (`q8`) means a smaller download and faster running; higher (`fp32`) means slightly better audio. |
 | **Code blocks** | What to do with code in the document. **Skip silently** is the default. |
@@ -186,7 +192,7 @@ lists each book's tracks under its own heading, and **Download every file** /
 | A red box saying it couldn't load the speech engine (or the MP3 encoder) | The engine isn't saved on this device yet and the internet isn't reachable — or a firewall is blocking `cdn.jsdelivr.net` or `huggingface.co`. Connect once and click Generate again; after one successful online run everything is saved and works without internet. If you only need to get audio out right now, choose WAV instead of MP3 (the encoder is a separate file). |
 | Nothing happens when you click Generate | Look for the red box. If there is none, open the browser console (see [Reporting problems](TESTING.md#how-to-capture-a-useful-error)) and check for errors. |
 | The page says the download is blocked from your filesystem | Follow the yellow hint on the page: it tells you how to serve the folder locally instead. |
-| It is very slow, or the status line said "WebGPU wasn't usable here" | Your browser couldn't get graphics-card access at all for this page (not even to try), so it's using the processor instead. This happens automatically — nothing to do — and still works, just at roughly real time (an hour of audio takes about an hour) instead of a fraction of that. If your graphics card normally works fine in this browser and generation is still slow, reload the page — this switches devices only once, at the start of a run. |
+| It is very slow, or the status line said "WebGPU wasn't usable here" | Your browser couldn't get graphics-card access at all for this page (not even to try), so it's using the processor instead. This happens automatically — nothing to do — and still works, but an hour of audio can take one to three hours instead of a few minutes. If your graphics card normally works fine in this browser and generation is still slow, reload the page — this switches devices only once, at the start of a run. |
 | The tab freezes for a bit right as generation starts, then works normally | Expected on a graphics card that works — that part runs directly rather than in the background, since it finishes fast enough that the brief pause is worth it. A tab frozen for more than a few seconds on a short document is not this; see the row above. |
 | The browser tab crashes on a very long book | The audio is held in memory while it is made. Split the document and do a few chapters at a time. |
 | A red box saying the synthesis worker crashed | Click Generate (or Preview) again — it starts a fresh attempt on its own. If it keeps happening, open the browser console (F12) and send the exact text there — that pins down the real cause much faster than guessing. |

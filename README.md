@@ -325,9 +325,39 @@ words are nearly all one letter long is rejoined into words. The judgement is
 made per line rather than per word, because a letterspaced `O N` is
 indistinguishable from an ordinary short word on its own.
 
-Limits worth knowing. Three or more columns, and pages where text flows round
-a figure, can still come out in the wrong order. Equations, figure labels and
-captions read poorly, and a References section is read in full. A line set in
+### The layout model (optional, off by default)
+
+Tick **Use the layout model for PDFs** under the drop box and each PDF page is
+also drawn as a picture and shown to
+[PP-DocLayoutV3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_onnx), an
+Apache-2.0 layout detector, run in the browser with
+[onnxruntime-web](https://onnxruntime.ai/). It marks each block on the page as
+body text, a title, a running head or foot, a page number, a footnote, a figure
+or chart, an equation, a table of contents or a reference list. The converter
+then reads only the body text and titles, block by block in column order, and
+tells you under the box what it left out (reference list, text inside figures,
+displayed equations, a table of contents). Untick it to have a reference list
+read.
+
+The first PDF downloads the model once, about 125 MB from Hugging Face, and
+keeps it in the browser's cache storage; **Remove saved model** deletes it.
+It is slower: on an ordinary laptop processor expect several seconds a page
+(about 8 seconds a page was measured on a server processor running one
+thread). A browser with WebGPU uses the graphics card instead, which should be
+much faster, but that path has not been tested. If the model cannot be
+downloaded or stops working partway, the message under the box says so and the
+rest of the PDF is read by the usual rules.
+
+On the ten test documents it cut paragraphs broken mid-sentence from 83 to 18,
+read a three-column journal page in order, and dropped running heads and
+figure labels the rules alone kept. With the box unticked the output is
+exactly what it was before.
+
+Limits worth knowing. Without the layout model, three or more columns, and
+pages where text flows round a figure, can still come out in the wrong order,
+equations, figure labels and captions read poorly, and a References section is
+read in full. With it, a figure caption is sometimes left out with the figure,
+and an acronym list set in two columns is read as one run-on paragraph. A line set in
 small caps is put back into ordinary case, which can leave a proper noun in
 lower case ("Silence is not golden: motivating Employee voice"). A scanned PDF has no text
 layer at all; that is detected and refused with an explanation rather than

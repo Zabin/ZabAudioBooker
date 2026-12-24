@@ -48,6 +48,14 @@ You should see a page headed "ZabAudioBooker" with four numbered sections.
    (the message under the box says so). Scanned PDFs are refused with an
    explanation because they contain no text at all.
 
+   **Use the layout model for PDFs** (off by default) adds a second opinion:
+   each page is shown as a picture to a small layout model, which marks running
+   heads, footnotes, figures, equations, tables of contents and reference lists
+   so they are left out, and reads three-column pages in order. The first PDF
+   with it ticked downloads the model once (about 125 MB) and keeps it; **Remove
+   saved model** deletes it again. Reading a PDF takes longer with it on, up to
+   several seconds a page. Untick it to have a reference list read aloud.
+
    Journal PDFs get two extra repairs: letterspaced headings set
    `I N T R O D U C T I O N` are rejoined into words, and digits hidden in an
    unmapped private-use font block — which is how some typesetters ship every

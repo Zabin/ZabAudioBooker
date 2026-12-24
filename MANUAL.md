@@ -43,9 +43,10 @@ You should see a page headed "ZabAudioBooker" with four numbered sections.
    box. Read it before you generate anything. Running heads, page numbers,
    footnotes and index pages are stripped automatically, but a PDF has no real
    structure, so the conversion is guesswork and sometimes gets it wrong. The
-   box is editable precisely so you can fix it. Two-column PDFs come out
-   scrambled, and scanned PDFs are refused with an explanation because they
-   contain no text at all.
+   box is editable precisely so you can fix it. Two-column pages are read one
+   column at a time, and pull quotes and number-heavy table rows are left out
+   (the message under the box says so). Scanned PDFs are refused with an
+   explanation because they contain no text at all.
 
    Journal PDFs get two extra repairs: letterspaced headings set
    `I N T R O D U C T I O N` are rejoined into words, and digits hidden in an

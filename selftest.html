@@ -475,6 +475,283 @@ step({
   },
 });
 
+step({
+  id: "pdf-layout", title: "PDF page layouts are read in order, with whole paragraphs",
+  why: "Automated: synthetic pages laid out like real journals and doctrine (two columns, a pull quote, a drop cap, a boxed sidebar, bullet lists, bold headings), so the right reading is known exactly.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, mdToSpeech } = appWin.ZAB;
+    // Body text at 10pt, about 5pt a character, 12pt line pitch.
+    const it = (str, x, y, size = 10, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+    const fill = (words, n) => Array.from({ length: n }, (_, i) => words[i % words.length]).join(" ");
+    const col = (lines, x, y0) => lines.map((s, i) => it(s, x, y0 - i * 12));
+    // Every line is exactly 46 characters (230pt) so the column edge is clean.
+    const line = s => (s + " " + fill(["alpha", "beta", "gamma", "delta"], 20)).slice(0, 46).trimEnd().padEnd(46, "x");
+
+    // 1. Two columns sharing baselines: read the left one, then the right,
+    //    and run a sentence on from the foot of one column to the head of
+    //    the next. A pull quote set across the gutter is left out.
+    const L = ["Left one", "Left two", "Left three", "Left four", "Left five", "Left six"].map(line);
+    const R = ["Right one", "Right two", "Right three", "Right four", "Right five", "Right six"].map(line);
+    L[5] = "Left six ends mid sentence and goes on to the".padEnd(46, " ").slice(0, 46);
+    R[0] = "next column where it ends." ;
+    const twoCol = { page: 1, w: 612, h: 792, items: [
+      ...col(L, 60, 700), ...col(R, 320, 700),
+      it("Pulled words repeated here", 230, 640, 12, { bold: true }),
+    ] };
+    const notes = [];
+    const md1 = pdfPagesToMarkdown([twoCol], { bodySize: 10, onNote: n => notes.push(n) });
+    assertTrue(md1.indexOf("Left five") < md1.indexOf("Right two"), "the whole left column should come before the right one");
+    assertTrue(md1.indexOf("Right two") < md1.indexOf("Right six"), "each column should read top to bottom");
+    assertMatch(md1, /goes on to the next column where it ends\./, "a sentence should run on from one column to the next");
+    assertTrue(!md1.includes("Pulled words"), "a pull quote across the gutter should be left out");
+    assertTrue(notes.some(n => /pull quote/i.test(n)), "leaving out a pull quote should be reported");
+
+    // 2. A drop cap: the first letter set three lines tall belongs to the
+    //    word beside it, and the short lines wrapped round it are one paragraph.
+    const capPage = { page: 1, w: 612, h: 792, items: [
+      it("T", 60, 676, 34),
+      it("he opening line sits beside a large capital", 90, 700),
+      it("letter and the next line does as well, all of", 90, 688),
+      it("it one paragraph that then runs on at full measure", 60, 676),
+      it("across the column to its natural end here.", 60, 664),
+    ] };
+    const md2 = pdfPagesToMarkdown([capPage], { bodySize: 10 });
+    assertMatch(md2, /^The opening line/m, "the drop cap should rejoin its word");
+    assertEqual(md2.trim().split(/\n\s*\n/).length, 1, "lines wrapped round a drop cap should stay one paragraph");
+
+    // 3. A bold line at body size, set apart, is a heading; a bullet list
+    //    with hanging indents gives one item per bullet, not one per line.
+    const listPage = { page: 1, w: 612, h: 792, items: [
+      it("Space Domain Awareness", 60, 700, 10, { bold: true }),
+      it("Awareness depends on three things, each of which needs the others", 60, 676),
+      it("to be of any use at all to the operator:", 60, 664),
+      it("•", 72, 652), it("sensors that can detect objects in every orbit regime and", 84, 652),
+      it("report them quickly;", 84, 640),
+      it("•", 72, 628), it("analysts who can turn those detections into a picture of", 84, 628),
+      it("what is happening; and", 84, 616),
+      it("•", 72, 604), it("networks that carry the picture to the people who act on it.", 84, 604),
+    ] };
+    const md3 = pdfPagesToMarkdown([listPage], { bodySize: 10 });
+    assertMatch(md3, /^#+ Space Domain Awareness$/m, "a bold body-size line set apart should be a heading");
+    assertEqual((md3.match(/^- /gm) || []).length, 3, "three bullets should give three list items");
+    assertMatch(md3, /^- sensors that can detect objects in every orbit regime and report them quickly;$/m,
+      "a bullet's continuation line should join its item");
+    assertMatch(md3, /needs the others to be of any use/, "a paragraph should not break at every line");
+    assertTrue(!/regime and\./.test(mdToSpeech(md3)), "no full stop should be spoken in the middle of an item");
+
+    // 4. Line-end hyphens: kept where the document shows a compound, removed
+    //    where the typesetter split a word. Hidden 1pt text is dropped.
+    const hyphPage = { page: 1, w: 612, h: 792, items: [
+      it("Joint decision-making is hard. The staff supports decision-", 60, 700),
+      it("making and the sustain-", 60, 688),
+      it("ment of the force over time, every single day.", 60, 676),
+      it("research-article 123456 hidden metadata", 60, 760, 1),
+    ] };
+    const md4 = pdfPagesToMarkdown([hyphPage], { bodySize: 10 });
+    assertMatch(md4, /supports decision-making and/, "a compound broken at its hyphen should keep the hyphen");
+    assertMatch(md4, /the sustainment of/, "a word split by the typesetter should be joined");
+    assertTrue(!md4.includes("hidden metadata"), "text set at 1pt should be dropped");
+
+    // 5. A boxed sidebar beside full-width text: the body reads straight
+    //    through, and the box is read on its own, not line by line between it.
+    const B = ["Body one of the narrowed text", "body two of the narrowed text", "body three of the narrowed tex", "body four ends the narrowing."];
+    const S = ["Box one of the sidebar text here", "box two of the sidebar text here", "box three of the sidebar text he", "box four ends the sidebar here."];
+    const boxPage = { page: 1, w: 612, h: 792, items: [
+      it("Full-width text opens the page and runs right across the whole of the", 60, 700),
+      it("measure before the box begins below it on the right hand side here", 60, 688),
+      ...B.map((s, i) => it(s, 60, 676 - i * 12)),
+      ...S.map((s, i) => it(s, 360, 674 - i * 12)),
+      it("Full-width text closes the page and runs right across the whole of it.", 60, 628),
+    ] };
+    const md5 = pdfPagesToMarkdown([boxPage], { bodySize: 10 });
+    assertTrue(md5.indexOf("body four") < md5.indexOf("Box one"), "the body text beside a box should be read before the box");
+    assertTrue(md5.indexOf("Box one") < md5.indexOf("box four") && md5.indexOf("box four") < md5.indexOf("Full-width text closes"),
+      "the box should be read as a whole");
+    assertMatch(md5, /right hand side here Body one/, "the text should run on into the narrowed lines");
+
+    return "Two columns read in order with a pull quote left out; a drop cap rejoined; a bold heading and a bullet list kept whole; compounds and split words told apart; hidden text dropped; a sidebar read on its own.";
+  },
+});
+
+step({
+  id: "pdf-ragged", title: "PDF body size, stray note numbers, ragged-right lines and stamped running heads",
+  why: "Automated: a report whose endnotes hold nearly as much text as its body, superscript note numbers raised just above a line, ragged-right prose whose lines stop short mid-sentence beside a word list that must stay apart, a running head under a stamped page number, and an endnotes heading left with nothing under it.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, bodySize } = appWin.ZAB;
+    const it = (str, x, y, size = 10, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+
+    // 1. Body text slightly outweighs small endnote text: the body size is
+    //    the size carrying the most text, not the median between the two.
+    const words = n => "word ".repeat(n).trim();
+    const sized = { page: 1, w: 612, h: 792, items: [
+      it(words(220), 60, 700, 11.5), it(words(200), 60, 600, 8), it(words(30), 60, 500, 10),
+    ] };
+    assertEqual(bodySize([sized]), 11.5, "the body size should be the size with the most text");
+
+    // 2. A superscript note number raised a little more than usual is not a
+    //    line of its own between the two halves of a sentence.
+    const notePage = { page: 1, w: 612, h: 792, items: [
+      it("an overall stabilizing effect during an era in which surprise attacks and nuclear", 60, 700),
+      it("arms imbalances were feared.", 60, 686),
+      it("1", 200, 690.5, 6.6),
+      it("By providing a means of verification, satellites also", 206, 686),
+      it("contributed to arms control agreements between the two Cold War superpowers.", 60, 672),
+    ] };
+    const md2 = pdfPagesToMarkdown([notePage], { bodySize: 10 });
+    assertMatch(md2, /and nuclear arms imbalances were feared\. By providing/, "the sentence should run on with the note number dropped");
+    assertTrue(!/\n\n1\n\n/.test(md2), "the note number should not stand as a paragraph");
+
+    // 3. Ragged-right prose: a line that stops short mid-sentence runs on to
+    //    the next; a word list's short lines below stay apart.
+    const ragged = { page: 1, w: 612, h: 792, items: [
+      it("Russia's defense industry has been able to maneuver around the Western sanctions regime so far", 60, 700),
+      it("because it continues to rely on stockpiles. Last year's report found that,", 60, 686),
+      it("during the first year of the war, sanctions created shortages of the higher-end foreign", 60, 672),
+      it("components and parts it needed to keep its factories going.", 60, 658),
+      it("to tape, to record", 60, 630),
+      it("to enlist, to sign up, to enroll, to register for a course or program", 60, 616),
+    ] };
+    const md3 = pdfPagesToMarkdown([ragged], { bodySize: 10 });
+    assertMatch(md3, /report found that, during the first year of the war/, "short lines mid-sentence should run on");
+    assertMatch(md3, /to tape, to record\n\nto enlist/, "a word list's short line should stay apart");
+
+    // 4. A running head sitting under a stamped page number, at the body
+    //    size, repeated on every page, is left out.
+    const pages = [1, 2, 3, 4].map(n => ({ page: n, w: 442, h: 690, items: [
+      it(String(33 + n), 1, 642, 6),
+      it("Space Strategy and Military Doctrine", 48, 608),
+      it(`Page ${n} begins with a line of body text that runs across the column.`, 48, 578),
+      it("A second line of body text on the page carries on across the column", 48, 564),
+      it("and a third line of body text on the page runs across the column too", 48, 550),
+      it("before a fourth line of body text on the page ends with a full stop.", 48, 536),
+    ] }));
+    const md4 = pdfPagesToMarkdown(pages, { bodySize: 10 });
+    assertTrue(!/Space Strategy and Military Doctrine/.test(md4), "the running head under a stamped number should be left out");
+
+    // 5. A heading with nothing after it is not read as a dangling title.
+    const tail = { page: 1, w: 612, h: 792, items: [
+      it("The last paragraph of the report ends here with a full stop.", 60, 700),
+      it("NOTES", 60, 640, 16),
+    ] };
+    const md5 = pdfPagesToMarkdown([tail], { bodySize: 10 });
+    assertTrue(!/NOTES/.test(md5), "a trailing heading with no text under it should be dropped");
+    return "body size by most text; stray note numbers rejoined; ragged lines run on, word lists kept apart; stamped running heads and an empty closing heading dropped";
+  },
+});
+
+step({
+  id: "pdf-web-print", title: "PDF from a web page or office program: stretched lines, Symbol bullets, leftover links and tags",
+  why: "Automated: a web page printed to PDF, where a raised note number pushes its line down mid-sentence, bullets set in the Symbol font arrive as private-use codes, and the page's links, a broken HTML tag and a video player's label come through as text; plus a quotation that ends a paragraph.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, decodePages, mdToSpeech } = appWin.ZAB;
+    const it = (str, x, y, size = 9, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+
+    // 1. A raised note number widens the gap to the next line, but the
+    //    sentence plainly runs on, so the paragraph does too. A real
+    //    paragraph gap still splits.
+    const web = { page: 1, w: 612, h: 792, items: [
+      it("The Arctic is an ample tale of economics and oil, territories, and politics, particularly the Russian reassertion on the Arctic", 15, 400),
+      it("region.", 15, 385), it("1", 50, 388, 3.6),
+      it(" Climate change is a precursor for the new geopolitical contest as the dawn of global warming is changing the peaceful", 54, 385),
+      it("pace of the region and the unprecedented changes in the Arctic are setting the course for a challenging situation.", 15, 374.5),
+      it("Russian Arctic strategy aims to develop untapped energy reservoirs to elevate its economy and this includes", 15, 348),
+      it("the interrelated projects of Yamal LNG and the Northern Sea Route, which are strengthening the Russian", 15, 337.5),
+      it("economy, while besides this the Russian attempts to build new bases add to the geopolitical calculus of", 15, 327),
+      it("the region, and Moscow is undergoing an overhaul of the old bases to counter threats to its oil and gas", 15, 316.5),
+      it("territories and to keep its hold on the untapped energy reservoirs in the region for many years to come.", 15, 306),
+    ] };
+    const md1 = pdfPagesToMarkdown([web], { bodySize: 9 });
+    assertMatch(md1, /reassertion on the Arctic region\./, "a line pushed down by a note number should run on");
+    assertMatch(md1, /challenging situation\.\n\nRussian Arctic strategy/, "a real paragraph gap should still split");
+
+    // 2. Bullets in the Symbol font come through as U+F0B7; with the font
+    //    named they become bullets and the list reads as a list. An
+    //    end-of-article dingbat goes quietly; an unknown code is still counted.
+    const sym = { page: 1, w: 612, h: 792, items: [
+      it("\uF0B7", 60, 700, 10, { face: "Symbol" }), it("Biodiversity Strategy", 78, 700, 10),
+      it("\uF0B7", 60, 686, 10, { face: "Symbol" }), it("Blue Economy and blue growth", 78, 686, 10),
+      it("conflict and strife. \uF0B3", 60, 660, 10, { face: "Wingdings2" }),
+      it("Database copyright \uF6D9 2026.", 60, 640, 10, { face: "Times" }),
+      it("\uE123", 60, 620, 10, { face: "Arial" }),
+    ] };
+    const dec = decodePages([sym], new Map());
+    const strs = dec.pages[0].items.map(i => i.str);
+    assertEqual(strs[0], "•", "a Symbol-font bullet should become a bullet");
+    assertEqual(strs[4], "conflict and strife. ", "a decorative dingbat should be dropped");
+    assertEqual(strs[5], "Database copyright © 2026.", "Adobe's private-use copyright sign should be a copyright sign");
+    assertEqual(dec.dropped, 1, "only the unknown private-use code should be counted as dropped");
+    const md2 = pdfPagesToMarkdown(dec.pages, { bodySize: 10 });
+    assertMatch(md2, /- Biodiversity Strategy\n\n- Blue Economy/, "the bullets should make a list");
+
+    // 3. Read aloud, a page's bracketed links, a broken tag, the video
+    //    label and an empty bracket are left out; a closing quotation mark
+    //    already ends the sentence.
+    const md3 = "(https://example.org)\n\n(https://example.org/my-account/)\n\n# Title\n\n" +
+      "“They have never had the need to.” </span\n\n<span style=\"subtitle\n\nThe Arctic Council (https://arctic-council.org) met in March.";
+    const sp = mdToSpeech(md3);
+    assertTrue(!/\(|<|span|https/.test(sp), "links, brackets and tag pieces should not be read: " + sp);
+    assertMatch(sp, /need to\.”\n\n/, "no extra stop after a closing quotation mark");
+    assertMatch(sp, /The Arctic Council met in March\./, "a link inside a sentence should leave the sentence whole");
+    const md4 = pdfPagesToMarkdown([{ page: 1, w: 612, h: 792, items: [
+      it("A paragraph of body text before an embedded video on the page runs across", 60, 700, 10),
+      it("the column and then ends here with a full stop.", 60, 688, 10),
+      it("Watch on", 60, 662, 10),
+      it("A paragraph of body text after the embedded video on the page runs across", 60, 636, 10),
+      it("the column and then ends here with a full stop.", 60, 624, 10),
+    ] }], { bodySize: 10 });
+    assertTrue(!/Watch on/.test(md4), "a video player's label should be left out");
+    return "a note number's stretched gap runs on; Symbol and Wingdings bullets read as a list, dingbats dropped; links, broken tags and a video label left unread";
+  },
+});
+
+step({
+  id: "pdf-glyph-shift", title: "PDF fonts that store glyph numbers are decoded; stacked running heads are removed",
+  why: "Automated: a synthetic font whose letters sit 29 codes low (as old Windows print-to-PDF fonts do), and a three-line running head repeated on every page well below the usual margin band.",
+  kind: "auto",
+  run: async () => {
+    const { pdfPagesToMarkdown, glyphShiftPlan } = appWin.ZAB;
+    const it = (str, x, y, size = 10, extra = {}) =>
+      ({ str, x, y, size, rot: 0, width: str.length * size * 0.5, ...extra });
+    const low = s => [...s].map(ch => String.fromCharCode(ch.charCodeAt(0) - 29)).join("");
+
+    // 1. A font whose every character sits 29 codes low reads again; an
+    //    ordinary font beside it is left alone.
+    const sentence = "The forge is the fundamental tool of the blacksmith.";
+    const page = { page: 1, w: 612, h: 792, items: [
+      it(low(sentence), 60, 700, 10, { font: "f1" }),
+      it(low("It heats the metal to make it soft and workable."), 60, 680, 10, { font: "f1" }),
+      it("An ordinary line in another font, ending here.", 60, 640, 10, { font: "f2" }),
+    ] };
+    assertEqual(glyphShiftPlan([page]).get("f1"), 29, "the shifted font's distance should be found");
+    assertTrue(!glyphShiftPlan([page]).has("f2"), "an ordinary font should not be shifted");
+    const notes = [];
+    const md = pdfPagesToMarkdown([page], { bodySize: 10, onNote: n => notes.push(n) });
+    assertMatch(md, /The forge is the fundamental tool of the blacksmith\./, "shifted text should be decoded");
+    assertMatch(md, /An ordinary line in another font, ending here\./, "ordinary text should be unchanged");
+    assertTrue(notes.some(n => /numbered shapes/.test(n)), "decoding by position should be reported");
+
+    // 2. A running head of three lines, the lowest well below the usual top
+    //    band, repeated on every page, is furniture; the body is read whole
+    //    across the page break.
+    const pages = [1, 2, 3, 4].map(n => ({ page: n, w: 612, h: 792, items: [
+      it("Gas Forge Construction Manual", 168, 732, 20),
+      it("by A. Smith, copyright 2007", 198, 709, 14),
+      it("www.example.com", 225, 693, 14),
+      it(n === 1 ? "The benefits of the propane forge are that it is easy on and" : `page ${n} body text that runs to the full width of the column.`, 60, 600),
+      it(n === 1 ? "easy off, and faster to start up than any coal fire" : "A second line on the page that also ends in a full stop here.", 60, 588),
+    ] }));
+    const md2 = pdfPagesToMarkdown(pages, { bodySize: 10 });
+    assertTrue(!/Construction Manual|copyright 2007|example\.com/.test(md2), "a stacked running head should be left out");
+    return "a glyph-number font decoded and reported; a three-line running head removed";
+  },
+});
+
 group("Encoding & containers — instant, synthetic audio");
 
 step({
